@@ -148,13 +148,15 @@ def package(stage, project, name, sha, build):
     (dest / "BUILD.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     files = sorted(path for path in dest.rglob("*") if path.is_file())
     manifest = "".join(digest(p) + "  " + p.relative_to(dest).as_posix() + "\n" for p in files)
-    (dest / "SHA256SUMS.txt").write_text(manifest, encoding="utf-8")
+    (dest / "SHA256SUMS.txt").write_bytes(manifest.encode("utf-8"))
     archive = OUT / (name + "-win-x64-" + sha[:7] + ".zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path in files + [dest / "SHA256SUMS.txt"]:
             z.write(path, path.relative_to(dest).as_posix())
     with zipfile.ZipFile(archive) as z:
         test = stage / ("verify-" + name)
+        if b"\r" in z.read("SHA256SUMS.txt"):
+            raise RuntimeError("Checksum files require LF line endings")
         z.extractall(test)
         for file in files:
             if digest(test / file.relative_to(dest)) != digest(file):
@@ -180,7 +182,7 @@ def main():
         (stage / "global.json").write_text(json.dumps({"sdk": {"version": SDK, "rollForward": "disable"}}))
         stage_sources(stage)
         hashes = [package(stage, p, n, sha, git("rev-parse", "HEAD")) for p, n in SERVICES.items()]
-    (OUT / "SHA256SUMS.txt").write_text("".join(hashes), encoding="utf-8")
+    (OUT / "SHA256SUMS.txt").write_bytes("".join(hashes).encode("utf-8"))
     print("".join(hashes))
 
 
