@@ -18,12 +18,21 @@ foreach ($line in (Get-Content -LiteralPath $manifest -Encoding UTF8)) {
     if ($files.ContainsKey($Matches[2])) {throw 'Duplicate entry'}
     $files[$Matches[2]] = $Matches[1]
 }
+function Get-DistributionSha256([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function Test-Distribution([string]$Root) {
     foreach ($name in $files.Keys) {
         $path = Join-Path $Root $name
         $item = Get-Item -LiteralPath $path -Force
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $files[$name]) {
+            (Get-DistributionSha256 $path) -ne $files[$name]) {
             throw "Checksum mismatch for $name"
         }
     }
@@ -42,7 +51,7 @@ function Copy-Distribution([string]$Source, [string]$Destination) {
         $from = Join-Path $Source $name
         $to = Join-Path $Destination $name
         Copy-Item -LiteralPath $from -Destination $to
-        if ((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash) {
+        if ((Get-DistributionSha256 $from) -ne (Get-DistributionSha256 $to)) {
             throw "Copy failed for $name"
         }
     }

@@ -64,8 +64,9 @@ def example(manager):
 
 def smoke_windows(folder, name, manager):
     # Run an unpacked copy against a loopback listener. No credentials or real data.
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
-                    "-File", str(folder / "Service.ps1"), "-Mode", "Integrity"], check=True)
+    for shell in ("powershell.exe", "pwsh.exe"):
+        subprocess.run([shell, "-NoProfile", "-NonInteractive",
+                        "-File", str(folder / "Service.ps1"), "-Mode", "Integrity"], check=True)
     cluster = folder / "test-cluster"
     uid = "00000000-0000-0000-0000-000000000001"
     log = cluster / uid / "1Cv8Log"
