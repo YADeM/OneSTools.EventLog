@@ -12,6 +12,7 @@ namespace OneSTools.EventLog.Exporter.Core
         public int CollectedFactor { get; set; } = 2;
         public int ReadingTimeout { get; set; } = 1;
         public CheckpointMode CheckpointMode { get; set; } = CheckpointMode.Legacy;
+        public string HealthFolder { get; set; }
         public bool LoadArchive { get; set; } = false;
         public DateTime SkipEventsBeforeDate { get; set; }
     }

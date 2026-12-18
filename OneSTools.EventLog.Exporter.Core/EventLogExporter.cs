@@ -15,6 +15,7 @@ namespace OneSTools.EventLog.Exporter.Core
         private readonly int _collectedFactor;
         private readonly bool _loadArchive;
         private readonly CheckpointMode _checkpointMode;
+        private readonly string _healthFolder;
 
         // Exporter settings
         private readonly string _logFolder;
@@ -47,6 +48,7 @@ namespace OneSTools.EventLog.Exporter.Core
             _collectedFactor = settings.CollectedFactor;
             _loadArchive = settings.LoadArchive;
             _checkpointMode = settings.CheckpointMode;
+            _healthFolder = settings.HealthFolder;
             _timeZone = settings.TimeZone;
             _readingTimeout = settings.ReadingTimeout;
             _skipEventsBeforeDate = settings.SkipEventsBeforeDate;
@@ -65,7 +67,9 @@ namespace OneSTools.EventLog.Exporter.Core
             _writingMaxDop = configuration.GetValue("Exporter:WritingMaxDegreeOfParallelism", 1);
             _collectedFactor = configuration.GetValue("Exporter:CollectedFactor", 2);
             _loadArchive = configuration.GetValue("Exporter:LoadArchive", false);
-            _checkpointMode = configuration.GetValue("Exporter:CheckpointMode", CheckpointMode.Legacy);
+            _checkpointMode = configuration.GetValue("Exporter:CheckpointMode",
+                storage is ClickHouse.ClickHouseStorage ? CheckpointMode.Require : CheckpointMode.Legacy);
+            _healthFolder = configuration["Exporter:HealthFolder"];
             _readingTimeout = configuration.GetValue("Exporter:ReadingTimeout", 1);
             _skipEventsBeforeDate = configuration.GetValue("Exporter:SkipEventsBeforeDate", DateTime.MinValue);
 
@@ -104,6 +108,14 @@ namespace OneSTools.EventLog.Exporter.Core
                 _logger?.LogWarning("\"Load archive\" mode enabled");
 
             _logger?.LogInformation($"Portion per request: {_portion}");
+
+            if (!_loadArchive && _storage is ClickHouse.ClickHouseStorage ch)
+            {
+                var pump = new LivePump(_logger, ch, ch.DatabaseName, _portion, GetReaderSettingsAsync,
+                    ch.Disconnect, _healthFolder);
+                await pump.Run(cancellationToken).ConfigureAwait(false);
+                return;
+            }
 
             InitializeDataflow(cancellationToken);
 

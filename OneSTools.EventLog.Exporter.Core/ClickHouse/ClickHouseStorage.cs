@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Data.Common;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,33 +99,38 @@ namespace OneSTools.EventLog.Exporter.Core.ClickHouse
             }
             catch (Exception ex)
             {
-                _logger?.LogError(ex, $"Failed to write data to {_databaseName}");
+                _logger?.LogError("Write to {Database} failed ({ErrorType})", _databaseName, ex.GetType().Name);
                 throw;
             }
 
             _logger?.LogDebug($"{entities.Count} items were being written to {_databaseName}");
         }
 
-        public void Dispose()
+        internal string DatabaseName => _databaseName;
+
+        internal void Disconnect()
         {
-            _connection?.Dispose();
+            var connection = _connection;
+            _connection = null;
+            connection?.Dispose();
         }
+
+        public void Dispose() => Disconnect();
 
         private void Init()
         {
             if (_connectionString == string.Empty)
                 throw new Exception("Connection string is not specified");
 
-            _databaseName = Regex.Match(_connectionString, "(?<=Database=).*?(?=(;|$))", RegexOptions.IgnoreCase).Value;
-            _connectionString = Regex.Replace(_connectionString, "Database=.*?(;|$)", "");
-
-            if (string.IsNullOrWhiteSpace(_databaseName))
+            var builder = new DbConnectionStringBuilder { ConnectionString = _connectionString };
+            if (!builder.TryGetValue("Database", out var database) || string.IsNullOrWhiteSpace(database.ToString()))
                 throw new Exception("Database name is not specified");
-            else
-                _databaseName = FixDatabaseName(_databaseName);
+            _databaseName = NormalizeDatabaseName(database.ToString());
+            builder.Remove("Database");
+            _connectionString = builder.ConnectionString;
         }
 
-        private static string FixDatabaseName(string name)
+        internal static string NormalizeDatabaseName(string name)
             => Regex.Replace(name, @"(?:\W|-)", "_", RegexOptions.Compiled);
 
         private async Task CreateConnectionAsync(CancellationToken cancellationToken = default)

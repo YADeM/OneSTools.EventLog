@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import time
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -44,7 +45,7 @@ def stage_sources(target):
 
 
 def example(manager):
-    exporter = dict(StorageType=1, CheckpointMode="Require", LoadArchive=False,
+    exporter = dict(StorageType=1, CheckpointMode="Require", LoadArchive=False, HealthFolder="health",
                     TimeZone="Europe/Moscow", WritingMaxDegreeOfParallelism=1,
                     ReadingTimeout=1, Portion=10000, CollectedFactor=3)
     conn = "Host=clickhouse.example.invalid;Protocol=https;Port=8443;Username=eventlog_writer;"
@@ -63,6 +64,8 @@ def example(manager):
 
 def smoke_windows(folder, name, manager):
     # Run an unpacked copy against a loopback listener. No credentials or real data.
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-File", str(folder / "Service.ps1"), "-Mode", "Integrity"], check=True)
     cluster = folder / "test-cluster"
     uid = "00000000-0000-0000-0000-000000000001"
     log = cluster / uid / "1Cv8Log"
@@ -92,7 +95,23 @@ def smoke_windows(folder, name, manager):
                 data = client.recv(256)
                 if not data.startswith((b"GET ", b"POST ")):
                     raise RuntimeError("Expected HTTP from " + name)
-            print("PASS Windows startup and loopback HTTP request:", name)
+                client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            status = folder / "health" / "stream-demo_el.json"
+            end = time.monotonic() + 15
+            while time.monotonic() < end:
+                if status.exists():
+                    record = json.loads(status.read_bytes())
+                    if record["Pid"] == process.pid and record["State"].startswith("checkpoint-"):
+                        break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Missing connection failure report for " + name)
+            client, _ = listener.accept()
+            with client:
+                client.settimeout(10)
+                if not client.recv(256).startswith((b"GET ", b"POST ")):
+                    raise RuntimeError("Expected a second HTTP request from " + name)
+            print("PASS Windows startup, HTTP 503, health report and automatic reconnect:", name)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -140,6 +159,7 @@ def package(stage, project, name, sha, build):
             raise RuntimeError("Unexpected file in distribution: " + file.name)
     add_licenses(dest / "licenses", version)
     shutil.copyfile(HERE / "README.md", dest / "README.md")
+    shutil.copyfile(HERE / "Service.ps1", dest / "Service.ps1")
     (dest / "appsettings.example.json").write_text(
         json.dumps(example(manager), indent=2) + "\n", encoding="utf-8")
     info = dict(application=name, repository="YADeM/OneSTools.EventLog", source=sha,
@@ -170,7 +190,7 @@ def package(stage, project, name, sha, build):
 def main():
     if subprocess.check_output(["dotnet", "--version"], text=True).strip() != SDK:
         raise RuntimeError("Use .NET SDK " + SDK)
-    paths = ["OneSTools.EventLog*", "tests/CheckpointPolicy"]
+    paths = ["OneSTools.EventLog*", "tests/CheckpointPolicy", "tests/LiveRecovery"]
     if git("status", "--porcelain", "--", *paths):
         raise RuntimeError("Build from a clean source tree")
     sha = git("log", "-1", "--format=%H", "--", *paths)

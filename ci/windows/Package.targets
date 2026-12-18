@@ -3,6 +3,5 @@
   <ItemGroup>
     <PackageReference Update="Microsoft.Extensions.Hosting;Microsoft.Extensions.Hosting.Abstractions;Microsoft.Extensions.Logging.Abstractions;Microsoft.Extensions.Hosting.WindowsServices;Microsoft.Extensions.Hosting.Systemd" Version="10.0.16" />
     <PackageReference Update="NodaTime" Version="3.2.2" />
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" Condition="'$(MSBuildProjectName)'=='OneSTools.EventLog.Exporter.Core'" />
   </ItemGroup>
 </Project>

@@ -41,6 +41,9 @@ jobs:
       - name: Test checkpoint policy and rotated LGP
         run: dotnet run --project tests/CheckpointPolicy -c Release -p:TestFramework=net10.0
 
+      - name: Test live recovery, lost INSERT reply and stalled journal
+        run: dotnet run --project tests/LiveRecovery -c Release -p:GeneratePackageOnBuild=false
+
       - name: Publish standalone Windows executables and test both ZIPs
         run: python ci/windows/package.py
 

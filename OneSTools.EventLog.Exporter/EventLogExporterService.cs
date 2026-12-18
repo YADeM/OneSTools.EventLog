@@ -36,7 +36,8 @@ namespace OneSTools.EventLog.Exporter
                 {
                     _logger?.LogCritical(ex, "Failed to execute EventLogExporter");
                 }
-                await Task.Delay(5000);
+                try { await Task.Delay(5000, stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             }
         }
 
