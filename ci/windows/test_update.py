@@ -27,8 +27,9 @@ PREVIOUS = "d61e5a4f945fef0c3247e69b23ff0f985cffbe0a"
 def previous_build():
     with tempfile.TemporaryDirectory(prefix="old-") as tmp:
         clone = Path(tmp) / "fork"
-        subprocess.run(["git", "clone", "--quiet", "--local", "--no-checkout", str(ROOT), str(clone)],
-                       check=True)
+        # The runner's checkout and temporary directory can be on different Windows volumes.
+        subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout",
+                        str(ROOT), str(clone)], check=True)
         subprocess.run(["git", "checkout", "--quiet", "--detach", PREVIOUS], cwd=clone, check=True)
         shutil.copyfile(ROOT / "global.json", clone / "global.json")
         subprocess.run([sys.executable, "ci/windows/package.py"], cwd=clone, check=True, timeout=360)
