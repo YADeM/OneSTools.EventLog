@@ -9,6 +9,7 @@ namespace OneSTools.EventLog
     // Keep only a window while locating the end, even across a live append.
     internal sealed class LgpRecordReader
     {
+        internal const int RequiredFields = 17;
         private const int MaxBytes = 16 * 1024 * 1024;
         internal const int MaxDepth = 64;
         internal const int MaxFields = 65536;
@@ -20,10 +21,13 @@ namespace OneSTools.EventLog
         private long _depth;
         private long _fields;
         private bool _tooDeep;
-        private bool _quoted;
-        private int _quotedDateDigits = -1;
-        private int _quotedSeparators;
+        private enum Field { Start, Bare, Quoted, ClosingQuote, End }
+        private Field _field;
+        private long _rootFields;
+        private int _quotedDateDigits;
         private bool _quotedRecordStart;
+        private bool _headerInField;
+        private bool _ambiguous;
         private bool _complete;
         private bool _header;
         private int _prefixLength;
@@ -106,8 +110,10 @@ namespace OneSTools.EventLog
                         _trailingSpace = false;
                         _tooDeep = false;
                         _quotedDateDigits = -1;
-                        _quotedSeparators = 0;
-                        _quotedRecordStart = false;
+                        _quotedRecordStart = _headerInField = false;
+                        _ambiguous = false;
+                        _rootFields = 1;
+                        _field = Field.Start;
                         Start = Position;
                         return true;
                     }
@@ -134,29 +140,59 @@ namespace OneSTools.EventLog
             else _timestamp[_timestampLength++] = b;
         }
 
-        // A date or a partial header can be literal comment text. In a following
-        // LGP record the quote opening the comment comes after at least nine
-        // field separators. The timestamp itself can also be quoted.
+        // A timestamp in a string is ordinary text unless the outer fields
+        // break off early or a quote no longer delimits a complete value.
+        // Track the timestamp across quotes since the date itself may be quoted.
         private void CheckQuotedHeader(byte b)
         {
-            if (_quotedRecordStart) return;
-            if (_quotedSeparators > 0)
-            {
-                if (b == '"') _quotedSeparators = 0;
-                else if (b == ',' && ++_quotedSeparators == 9) _quotedRecordStart = true;
-            }
-            else if (_quoted && b == '{') _quotedDateDigits = 0;
+            if (_headerInField) return;
+            if (_field == Field.Quoted && b == '{') _quotedDateDigits = 0;
             else if (_quotedDateDigits >= 0)
             {
                 if (b >= '0' && b <= '9' && _quotedDateDigits < 14) _quotedDateDigits++;
                 else if (_quotedDateDigits == 14 && b == ',')
                 {
-                    _quotedSeparators = 1;
+                    _quotedRecordStart = _headerInField = true;
                     _quotedDateDigits = -1;
+                    // Transaction and data are lists, never quoted scalars.
+                    if (_depth == 1 && (_rootFields == 3 || _rootFields == 12)) _ambiguous = true;
                 }
                 else if ((_quotedDateDigits != 0 && _quotedDateDigits != 14) || (!Space(b) && b != '"'))
                     _quotedDateDigits = -1;
             }
+        }
+
+        // Only separators outside strings contribute to the record shape.
+        // Defer the decision about a closing quote until the next byte, even
+        // if a doubled quote is split across buffers or a live append.
+        private bool IsDelimiter(byte b)
+        {
+            if (_field == Field.Quoted)
+            {
+                if (b == '"') _field = Field.ClosingQuote;
+                return false;
+            }
+            // Separators in another event's comment can mimic a long row.
+            // A real suffix still has to start its data field with a list.
+            if (_quotedRecordStart && _depth == 1 && _rootFields == 12 &&
+                _field == Field.Start && !Space(b) && b != '{') _ambiguous = true;
+            if (b == '"')
+            {
+                if (_field != Field.Start && _field != Field.ClosingQuote && _headerInField) _ambiguous = true;
+                _field = Field.Quoted;
+                return false;
+            }
+            if (_field == Field.ClosingQuote) _field = Field.End;
+            if (Space(b)) return false;
+            if (b == ',' || b == '}')
+            {
+                _headerInField = false;
+                _field = b == ',' ? Field.Start : Field.End;
+                return true;
+            }
+            if (_field == Field.End && _headerInField) _ambiguous = true;
+            _field = b == '{' ? Field.Start : Field.Bare;
+            return b == '{';
         }
 
         internal bool Read(CancellationToken token)
@@ -168,24 +204,24 @@ namespace OneSTools.EventLog
             while (_index < _count || Fill(token))
             {
                 byte b = _buffer[_index++];
-                if (_fields == 1 && _timestampLength >= 0 && (_quoted || b != ',' && b != '}'))
+                if (_fields == 1 && _timestampLength >= 0 && (_field == Field.Quoted || b != ',' && b != '}'))
                     CaptureTimestamp(b);
-                if (_quoted || _quotedDateDigits >= 0) CheckQuotedHeader(b);
-                // In 1C a doubled quote toggles twice, even across buffer boundaries.
-                if (b == '"') _quoted = !_quoted;
-                else if (!_quoted)
+                if (_field == Field.Quoted || _quotedDateDigits >= 0) CheckQuotedHeader(b);
+                if (!IsDelimiter(b)) continue;
+                if (b == '{')
                 {
-                    if (b == '{')
-                    {
-                        _fields++;
-                        if (++_depth > MaxDepth) _tooDeep = true;
-                    }
-                    else if (b == ',') _fields++;
-                    else if (b == '}' && --_depth == 0)
-                    {
-                        _complete = true;
-                        return true;
-                    }
+                    _fields++;
+                    if (++_depth > MaxDepth) _tooDeep = true;
+                }
+                else if (b == ',')
+                {
+                    _fields++;
+                    if (_depth == 1) _rootFields++;
+                }
+                else if (--_depth == 0)
+                {
+                    _complete = true;
+                    return true;
                 }
             }
             throw new EventLogReaderTimeoutException();
@@ -195,10 +231,11 @@ namespace OneSTools.EventLog
         // appear to end the damaged record. Check the suffix without consuming it.
         internal void ConfirmBoundary(CancellationToken token)
         {
+            bool ambiguous = _ambiguous || _quotedRecordStart && _rootFields < RequiredFields;
             bool AtNextRecord(int b)
             {
-                if (b == -1 && _quotedRecordStart) throw new EventLogReaderTimeoutException();
-                if (b == -1 || b == '{' && !_quotedRecordStart) return true;
+                if (b == -1 && ambiguous) throw new EventLogReaderTimeoutException();
+                if (b == -1 || b == '{' && !ambiguous) return true;
                 if (b == ',' || b == ' ' || b == '\t' || b == '\r' || b == '\n') return false;
                 throw UnknownBoundary();
             }

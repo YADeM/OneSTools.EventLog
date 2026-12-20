@@ -4,6 +4,7 @@ using OneSTools.EventLog;
 
 const string Header = "\ufeff1CV8LOG(ver 2.0)\r\n";
 const string Prefix = Header + "00000000-0000-0000-0000-000000000000\r\n";
+const string Fragment = "{20250301000000,N,1,2,3,4,5,6,7,";
 const string FileName = "20250301000000.lgp";
 var folder = Directory.CreateTempSubdirectory("lgp-records-");
 string lgf = Path.Combine(folder.FullName, "1Cv8.lgf");
@@ -194,7 +195,7 @@ void Limits()
     string first = Prefix + Record("before") + ",\r\n";
     var halves = Record("SPLIT").Split("SPLIT");
     byte[] chunk = Encoding.UTF8.GetBytes(new string('я', 32768));
-    byte[] suffix = Encoding.UTF8.GetBytes("\"\"}}{продолжение" + halves[1]);
+    byte[] suffix = Encoding.UTF8.GetBytes(Fragment + "\"\"}}{продолжение" + halves[1]);
 
     void Write(int size)
     {
@@ -250,6 +251,98 @@ void Limits()
         using var reader = Open();
         CheckError(reader.ReadNextEventLogItem(), reason, 0, Bytes(bad), 1);
         Check(reader.ReadNextEventLogItem()?.Comment == "after", "Normal event after " + reason);
+    }
+}
+
+void FilterQuotedFragments()
+{
+    var old = Record("old", 1).Replace("20250301123456", "20240201120000");
+    var latest = Record("new", 1).Replace(",N,", ",\"N\",").Replace("20250301123456", "20250303120000");
+    foreach (var status in new[] { "N", "\"N\"" })
+    {
+        var record = Record(Fragment, 1).Replace(",N,\r\n", "," + status + ",\r\n");
+        var text = Prefix + old + ",\r\n" + record + ",\r\n" + latest;
+        File.WriteAllText(lgp, text);
+        foreach (var day in new[] { 2, 1 })
+        {
+            using var reader = Open(skipBefore: new DateTime(2025, 3, day, 0, 0, 0, DateTimeKind.Utc));
+            if (day == 1)
+                Check(reader.ReadNextEventLogItem() is { Id: 1, Comment: Fragment }, "Preserve a literal event fragment");
+            var item = reader.ReadNextEventLogItem();
+            Check(item?.Comment == "new" && item.Id == (day == 1 ? 2 : 1) && item.EndPosition == Bytes(text),
+                "Filter a quoted fragment by the outer timestamp");
+            Check(reader.ReadNextEventLogItem() == null, "EOF after date filter");
+        }
+    }
+}
+
+void QuotedFragments()
+{
+    foreach (var comment in new[] { Fragment, "},{", "},{\"\"x\"\"" + Fragment,
+        "},{20250301000000,N,{0,0},0,0,0,1,0,I," })
+    foreach (var status in new[] { "N", "\"N\"" })
+    {
+        var record = Record(comment, 1).Replace(",N,\r\n", "," + status + ",\r\n");
+        var bad = record.Replace("\r\n{0,0}", "\r\nwrong");
+        var first = Prefix + bad;
+        foreach (var suffix in new[] { "", ",\r\n" + bad + ",\r\n" + Record("last", 1) })
+        {
+            File.WriteAllText(lgp, first + suffix);
+            using var reader = Open();
+            CheckError(reader.ReadNextEventLogItem(), "InvalidRecord", Bytes(Prefix), Bytes(first), 1);
+            if (suffix != "")
+            {
+                var start = Bytes(first + ",\r\n");
+                CheckError(reader.ReadNextEventLogItem(), "InvalidRecord", start, start + Bytes(bad), 2);
+                Check(reader.ReadNextEventLogItem() is { Id: 3, Comment: "last" }, "Resume after quoted fragments");
+            }
+            Check(reader.ReadNextEventLogItem() == null, "One marker per bounded record");
+        }
+    }
+}
+
+void QuotedFieldIsolation()
+{
+    var record = Prefix + Record(Fragment, 1);
+    foreach (var bad in new[]
+    {
+        record.Replace(",N,\r\n", ",N\"mid\",\r\n"),
+        record.Replace(",N,\r\n", ",\"value\"tail,\r\n"),
+        record.Replace("{\"U\"},\"\"", "{\"U\"},\"value\"tail")
+    })
+    {
+        File.WriteAllText(lgp, bad);
+        using var reader = Open();
+        CheckError(reader.ReadNextEventLogItem(), "InvalidRecord", Bytes(Prefix), Bytes(bad), 1);
+    }
+}
+
+void UnclosedBeforeSeparators()
+{
+    var next = Record(",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},{", 1);
+    foreach (var broken in new[] { "{20250301123456,N,\"", Record("SPLIT", 1).Split("SPLIT")[0] })
+    {
+        File.WriteAllText(lgp, Prefix + broken + "not closed },\r\n" + next);
+        using var reader = Open();
+        Expect<InvalidDataException>(() => reader.ReadNextEventLogItem(),
+            "A broken record cannot be completed by separators in the following comment");
+    }
+}
+
+void UnclosedBeforeQuotedStatus()
+{
+    const string broken = Prefix + "{20250301123456,N,\"not closed },\r\n";
+    var next = Record("},{", 1).Replace(",N,", ",\"N\",");
+    foreach (var tail in new[] { next[..^1], next + ",\r\n" + Record("last", 1) })
+    {
+        File.WriteAllText(lgp, broken + tail);
+        foreach (var skip in new[] { default(DateTime), new DateTime(2025, 3, 2, 0, 0, 0, DateTimeKind.Utc) })
+        {
+            using var reader = Open(skipBefore: skip);
+            for (int attempt = 0; attempt < 2; attempt++)
+                Expect<InvalidDataException>(() => reader.ReadNextEventLogItem(),
+                    "A quoted status must not hide a false end inside the next comment");
+        }
     }
 }
 
@@ -361,6 +454,11 @@ try
     Boundaries();
     CorruptRecords();
     Limits();
+    FilterQuotedFragments();
+    QuotedFragments();
+    UnclosedBeforeSeparators();
+    QuotedFieldIsolation();
+    UnclosedBeforeQuotedStatus();
     Recovery();
     Console.WriteLine("OK Records");
 }

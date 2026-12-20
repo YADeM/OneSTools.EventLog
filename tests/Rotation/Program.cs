@@ -313,6 +313,45 @@ foreach (bool rotate in new[] { false, true })
         store.Rows[0].FileName == (rotate ? second : first), "date filter followed by " + (rotate ? "rotation" : "append"));
 }
 
+File.Delete(Source(second));
+using (var cancel = new CancellationTokenSource(5000))
+{
+    var parts = Record("SPLIT").Split("SPLIT");
+    long end;
+    using (var file = File.Create(Source(first)))
+    {
+        file.Write(Encoding.UTF8.GetBytes(header + parts[0]));
+        var chunk = Encoding.UTF8.GetBytes(new string('я', 32768));
+        for (int i = 0; i < 256; i++) file.Write(chunk);
+        file.Write(Encoding.UTF8.GetBytes("{20250301000000,N,1,2,3,4,5,6,7,\"\"}}}" + parts[1]));
+        end = file.Position;
+        file.Write(Encoding.UTF8.GetBytes(",\r\n" + Record("last")));
+    }
+    int retries = 0;
+    var store = new Store
+    {
+        Inserted = rows =>
+        {
+            if (rows.Single().Event == "EventLogExporter.ReadError") throw new IOException("lost response after commit");
+            cancel.Cancel();
+        }
+    };
+    var pump = new LivePump(null, store, "example", 1, ct => Resume(store, ct), () => retries++)
+    {
+        Wait = (_, _) =>
+        {
+            if (retries > 1) cancel.Cancel();
+            return Task.CompletedTask;
+        }
+    };
+    await pump.Run(cancel.Token);
+    Check(retries == 1 && store.Rows.Count == 2 && store.Rows[0].Id == 1 &&
+        store.Rows[0].FileName == first && store.Rows[0].EndPosition == end &&
+        store.Rows[0].Comment == $"code=RecordTooLarge start={Encoding.UTF8.GetByteCount(header)} end={end}" &&
+        store.Rows[1] is { Id: 2, Comment: "last" },
+        "one committed marker and recovery after an oversized quoted fragment");
+}
+
 sealed class Sandbox : IDisposable
 {
     private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("rotation-");

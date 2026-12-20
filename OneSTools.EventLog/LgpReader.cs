@@ -142,7 +142,7 @@ namespace OneSTools.EventLog
 
         private EventLogItem ParseFields(BracketsNode data, DateTime utc)
         {
-            if (data.Count < 17 || data[2].IsValueNode || data[11].IsValueNode) throw new FormatException();
+            if (data.Count < LgpRecordReader.RequiredFields || data[2].IsValueNode || data[11].IsValueNode) throw new FormatException();
             var transaction = data[2];
             long time = Hex(Value(transaction, 0));
             if (time < 0) throw new FormatException();
