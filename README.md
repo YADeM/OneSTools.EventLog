@@ -3,7 +3,9 @@
 [![Проверка служб Windows x64](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml)
 [![Выгрузка и перезапуск с ClickHouse](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml)
 
-**Версия форка 2.0.0.** В [инструкции для Windows x64](ci/windows/README.md) описаны обе автономные сборки с .NET 10, обновление и проверка выгрузки. Версию конкретного ZIP можно сверить по `BUILD.json`.
+**[Версия форка 2.1.0](https://github.com/YADeM/OneSTools.EventLog/releases/tag/v2.1.0).** В [инструкции для Windows x64](ci/windows/README.md) описаны обе автономные сборки с .NET 10, обновление и проверка выгрузки. Версию конкретного ZIP можно сверить по `BUILD.json`.
+
+В 2.1.0 оба проекта служб собираются для `net10.0`. При новой установке `Service.ps1` настраивает перезапуск после аварии. При обновлении скрипт создаёт резервную копию, переносит настройки и возвращает прежнюю сборку при ошибке. Если Windows временно блокирует файл состояния, служба повторяет запись PID и подтверждённой позиции.
 
 Библиотеки и службы читают LGF/LGP и отправляют события в ClickHouse или Elasticsearch. При непрерывной записи в ClickHouse экспортёр переходит между файлами по имени и восстанавливает позицию по `FileName` и `EndPosition`. Пакеты отправляются последовательно. Архивная загрузка и Elasticsearch используют TPL Dataflow.
 
@@ -206,7 +208,7 @@
 ```
 
 ### Использование:
-Приложения можно запускать из консоли или как службы. Для автономных архивов Windows x64 2.0.0 используйте [инструкцию из комплекта](ci/windows/README.md). Установка .NET отдельно не нужна.
+Приложения можно запускать из консоли или как службы. Для автономных архивов Windows x64 2.1.0 используйте [инструкцию из комплекта](ci/windows/README.md). Установка .NET отдельно не нужна.
 
 Проекты EventLogExporter и EventLogExportersManager используют `net10.0`. Обе библиотеки сохраняют целевую платформу `netstandard2.1`. Для сборки из исходников установите SDK .NET 10 и выполните `dotnet build OneSTools.EventLog.sln -c Release`. Для запуска DLL из `Build/Release/net10.0` нужны среда выполнения .NET 10 и настроенный `appsettings.json` для выбранной службы.
 
@@ -273,7 +275,7 @@ python3 -u ci/clickhouse_crash.py
 
 ### Исторические результаты тестирования
 
-Эти замеры относятся к прежней реализации. Производительность версии 2.0.0 зависит от источника и хранилища.
+Эти замеры относятся к прежней реализации. Производительность версии 2.1.0 зависит от источника и хранилища.
 Для теста был использован сервер с Intel Xeon E5-2643 3.40 GHz x2, 128 GB RAM и SAS дисками (Windows Server 2016). Экземпляр ElasticSearch установлен на хосте, экземпляр ClickHouse развернут на нем же в виртуальной машине (Hyper-V) с 4096 MiB RAM. Размер загружаемого журнала регистрации - 945 MiB.</br>
 
 |СУБД         |Порция|Время загрузки  |Потребляемая память  |Событий/сек  |MiB/сек  |Итоговый размер таблицы|
