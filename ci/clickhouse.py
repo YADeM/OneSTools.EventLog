@@ -112,9 +112,19 @@ class Journal:
         if process.poll() is not None:
             raise RuntimeError(f"Exporter exited early: {process.returncode}")
         path = health / f"stream-{self.database}.json"
-        if not path.exists():
-            return None
-        state = json.loads(path.read_bytes())
+        # LiveStatus atomically replaces the file. On Windows the name may be
+        # briefly inaccessible during ReplaceFile, even after a successful read.
+        for attempt in range(21):
+            try:
+                raw = path.read_bytes()
+                break
+            except FileNotFoundError:
+                return None  # First health report is still pending.
+            except PermissionError:
+                if os.name != "nt" or attempt == 20:
+                    raise
+                time.sleep(0.05)
+        state = json.loads(raw)
         if state["Pid"] != process.pid or state["Database"] != self.database:
             raise RuntimeError(f"Unexpected health record: {state}")
         return state

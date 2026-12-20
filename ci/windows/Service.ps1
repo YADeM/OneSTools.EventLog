@@ -120,6 +120,25 @@ namespace OneSTools {
     Write-Host "Verified SCM restart delays (ms) $($restartDelays -join ',') and reset (s) $resetSeconds"
 }
 
+function Read-HealthRecord([string]$Path) {
+    # Allow LiveStatus to replace the file while we read a complete snapshot.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            try {
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8)
+                try { $json = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+            break
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 20) {throw}
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    return ($json | ConvertFrom-Json)
+}
+
 function Remove-InstalledService {
     # Disable before stopping: a queued SCM restart can survive a manual stop.
     Set-Service -Name $service -StartupType Disabled
@@ -202,7 +221,7 @@ Assert-ServiceRecovery
 foreach ($database in $Databases) {
     if ($database -notmatch '^\w+$') {throw 'Invalid database name'}
     $path = Join-Path $target ('health\stream-' + $database + '.json')
-    $record = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    $record = Read-HealthRecord $path
     $age = [DateTime]::UtcNow - ([DateTime]$record.CheckedUtc).ToUniversalTime()
     Write-Host "$database $($record.State) id=$($record.Id) offset=$($record.Offset)"
     if ($record.Database -cne $database -or $record.Pid -ne $svc.ProcessId -or
