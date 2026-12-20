@@ -14,8 +14,10 @@ import uuid
 from clickhouse import ClickHouse
 
 VERSION = "25.8.33.6"
-ROOTFS = "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.2-x86_64.tar.gz"
-ROOTFS_SHA256 = "412454ed98025ad9cd910d13f3d448b184e81502baa83180e89f98d0f13674be"
+# The official "common-static" binary still requires the glibc ELF loader.
+ROOTFS = ("https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/"
+          "487d9833dca11a746bb161bf9c7d7277a17c41b3/bookworm/slim/oci/blobs/rootfs.tar.gz")
+ROOTFS_SHA256 = "4f533ded413922a274cb1da49863b31e97ccade8007d1238b7644a7534bc3200"
 SERVER = f"https://packages.clickhouse.com/tgz/lts/clickhouse-common-static-{VERSION}-amd64.tgz"
 SERVER_SHA512 = ("dcbf1046526a95f20fb5e176d03e975fe1f00ec30d803cbb61f6878a15bbda54"
                  "259dc028951fd3815f81862b15e6e221c98d323591fddb9c8bca521e057db602")
