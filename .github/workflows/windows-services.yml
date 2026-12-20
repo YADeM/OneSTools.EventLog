@@ -51,3 +51,6 @@ jobs:
 
       - name: Install both ZIPs with Service.ps1 and verify crash recovery in ClickHouse
         run: python -u ci/windows/test_install.py
+
+      - name: Test Service.ps1 update and automatic rollback against ClickHouse
+        run: python -u ci/windows/test_update.py

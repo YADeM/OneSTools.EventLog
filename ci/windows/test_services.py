@@ -118,12 +118,12 @@ def windows_service(exe):
 
 
 @contextmanager
-def unpacked(name):
-    archive, = OUT.glob(name + "-win-x64-*.zip")
+def unpacked(name, *, archives=OUT, build=None):
+    archive, = archives.glob(name + "-win-x64-*.zip")
     with tempfile.TemporaryDirectory(prefix="el-service-") as directory:
         with zipfile.ZipFile(archive) as package:
             info = json.loads(package.read("BUILD.json"))
-            if info["application"] != name or info["build"] != os.environ["GITHUB_SHA"]:
+            if info["application"] != name or info["build"] != (build or os.environ["GITHUB_SHA"]):
                 raise RuntimeError("Unexpected build for " + name)
             package.extractall(directory)
         yield Path(directory).resolve()

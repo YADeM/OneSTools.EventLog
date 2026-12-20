@@ -31,7 +31,7 @@ def require_removed():
 
 
 @contextmanager
-def installed(folder, app, shell, journals):
+def installed(folder, app, shell, journals, *, upgrade=None):
     if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
         raise RuntimeError("Only install on a disposable GitHub-hosted Windows runner")
@@ -42,11 +42,15 @@ def installed(folder, app, shell, journals):
     service = WindowsService(target / (app + ".exe"), name=SERVICE)
 
     def invoke(mode):
+        package = folder
+        if mode != "Install" and upgrade and (target / "fork.install").read_text(
+                encoding="ascii").strip() == os.environ["GITHUB_SHA"]:
+            package = upgrade
         print(f"Service.ps1 {mode}: {app} via {shell}", flush=True)
         args = " -Databases ($env:CI_DATABASES -split ',')" if mode == "Verify" else ""
         subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
                         "$ErrorActionPreference = 'Stop'\n.\\Service.ps1 -Mode " + mode + args],
-                       cwd=folder, check=True, timeout=180,
+                       cwd=package, check=True, timeout=180,
                        env=dict(os.environ, CI_DATABASES=",".join(j.database for j in journals)))
 
     # No sc.exe failure or Start-Service here. The packaged installer owns both.
@@ -61,8 +65,11 @@ def installed(folder, app, shell, journals):
         invoke("Rollback")
         require_removed()
         # Rollback intentionally retains the files. Only clean this job's own installation.
+        expected = {os.environ["GITHUB_SHA"]}
+        if upgrade:
+            expected.add(json.loads((folder / "BUILD.json").read_bytes())["build"])
         if (target.resolve() != target or
-                (target / "fork.install").read_text(encoding="ascii").strip() != os.environ["GITHUB_SHA"]
+                (target / "fork.install").read_text(encoding="ascii").strip() not in expected
                 or (target / "appsettings.json").read_bytes() != (folder / "appsettings.json").read_bytes()):
             raise RuntimeError("Expected this build's retained installation and unchanged settings")
         shutil.rmtree(target)
