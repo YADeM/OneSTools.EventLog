@@ -135,7 +135,7 @@ class Journal:
 
 
 @contextmanager
-def exporter(db, application, journals, mode, *, port=None):
+def exporter(db, application, journals, mode, *, port=None, expected_exit=None):
     with tempfile.TemporaryDirectory(prefix="exporter-") as directory:
         work = Path(directory)
         health = work / "health"
@@ -159,8 +159,9 @@ def exporter(db, application, journals, mode, *, port=None):
         print(f"Started {application} PID={process.pid} mode={mode}")
         try:
             yield process, health
-            if process.poll() is not None:
-                raise RuntimeError(f"{application} stopped before the shutdown request")
+            # Normally the service must still be running. A crash test must reap its own child.
+            if process.poll() != expected_exit:
+                raise RuntimeError(f"{application}: expected exit {expected_exit}, got {process.returncode}")
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -170,7 +171,7 @@ def exporter(db, application, journals, mode, *, port=None):
                 process.kill()
                 process.wait()
                 raise
-        if process.returncode:
+        if process.returncode != (expected_exit or 0):
             raise RuntimeError(f"{application} exited with {process.returncode}")
 
 

@@ -35,15 +35,14 @@ class LinkHandler(BaseHTTPRequestHandler):
         data = self.body()
         database = parse_qs(urlsplit(self.path).query).get("database", [""])[0]
         link = self.server
-        if link.fault and (database in link.dropped or link.dropped == link.targets):
+        if link.intercept and (database in link.dropped or link.dropped == link.targets):
             link.refused += 1
             return
         # ClickHouse.Client sends the SQL and binary batch together, often with gzip and a BOM.
         payload = gzip.decompress(data) if data.startswith(b"\x1f\x8b") else data
         insert = payload.removeprefix(b"\xef\xbb\xbf").lstrip().upper().startswith(b"INSERT INTO ")
-        cut = link.fault if insert and database in link.targets else None
-        if cut == "before-send":
-            link.dropped.add(database)
+        intercept = link.intercept if insert and database in link.targets else None
+        if intercept and intercept(database, "before-send"):
             return
 
         conn = http.client.HTTPConnection("127.0.0.1", link.upstream, timeout=10)
@@ -53,10 +52,11 @@ class LinkHandler(BaseHTTPRequestHandler):
             conn.request("POST", self.path, data, headers)
             reply = conn.getresponse()
             result = reply.read()
-            if cut == "lost-reply" and reply.status == 200:
-                link.dropped.add(database)
+            if intercept and reply.status == 200 and intercept(database, "lost-reply"):
                 return
             self.send_response(reply.status)
+            # The proxy serves one request per socket. Do not let the client pool a closing socket.
+            self.send_header("Connection", "close")
             for key, value in reply.getheaders():
                 if key.lower() in ("content-type", "content-encoding"):
                     self.send_header(key, value)
@@ -68,12 +68,12 @@ class LinkHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def test_link(db, journals):
+def test_link(db, journals, *, server_type=HTTPServer):
     # Only the exporters go through this port. Verification queries always go directly to db.
-    with HTTPServer(("127.0.0.1", 0), LinkHandler) as link:
+    with server_type(("127.0.0.1", 0), LinkHandler) as link:
         link.upstream = db.port
         link.targets = {journal.database for journal in journals}
-        link.fault = None
+        link.intercept = None
         link.dropped = set()
         link.refused = 0
         thread = threading.Thread(target=link.serve_forever)
@@ -110,11 +110,17 @@ def wait_state(streams, prefix, confirmed):
 
 
 def interrupt(db, link, streams, fault, segment):
+    def drop(database, stage):
+        if fault != stage:
+            return False
+        link.dropped.add(database)
+        return True
+
     confirmed = {journal: len(journal.expected) for journal in streams}
     print(f"Interrupting INSERT: {fault}. Write and checkpoint errors are expected until reconnect.")
     link.dropped.clear()
     link.refused = 0
-    link.fault = fault
+    link.intercept = drop
     for journal in streams:
         journal.append(segment, 1)
     wait_state(streams, "insert-", confirmed)
@@ -133,7 +139,7 @@ def interrupt(db, link, streams, fault, segment):
         journal.verify(db, fault + " offline", through=stored)
 
     print(f"Restoring link after {fault}, blocked requests={link.refused}")
-    link.fault = None
+    link.intercept = None
     wait_state(streams, "writing", confirmed)
     for journal, owner in streams.items():
         journal.wait(db, *owner)

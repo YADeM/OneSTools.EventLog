@@ -39,3 +39,6 @@ jobs:
 
       - name: Recover from interrupted INSERTs and lost replies without restarting either service
         run: python3 -u ci/clickhouse_outage.py
+
+      - name: Kill both exporters during INSERT and verify recovery from ClickHouse
+        run: python3 -u ci/clickhouse_crash.py
