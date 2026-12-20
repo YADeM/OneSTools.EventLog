@@ -9,9 +9,9 @@
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build-manager",
-            "program": "${workspaceFolder}/Build/Debug/net5.0/EventLogExportersManager.dll",
+            "program": "${workspaceFolder}/Build/Debug/net10.0/EventLogExportersManager.dll",
             "args": [],
-            "cwd": "${workspaceFolder}/Build/Debug/net5.0",
+            "cwd": "${workspaceFolder}/Build/Debug/net10.0",
             "console": "internalConsole",
             "stopAtEntry": false
         },
@@ -20,9 +20,9 @@
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build-exporter",
-            "program": "${workspaceFolder}/Build/Debug/net5.0/EventLogExporter.dll",
+            "program": "${workspaceFolder}/Build/Debug/net10.0/EventLogExporter.dll",
             "args": [],
-            "cwd": "${workspaceFolder}/Build/Debug/net5.0",
+            "cwd": "${workspaceFolder}/Build/Debug/net10.0",
             "console": "internalConsole",
             "stopAtEntry": false
         },

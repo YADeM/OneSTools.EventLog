@@ -35,14 +35,6 @@ def stage_sources(target):
         dest = target / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, dest)
-    for project in SERVICES:
-        path = target / project / (project + ".csproj")
-        old = b"<TargetFramework>net5.0</TargetFramework>"
-        src = path.read_bytes()
-        if src.count(old) != 1:
-            raise RuntimeError("Review the Windows target for " + project)
-        path.write_bytes(src.replace(old, old.replace(b"net5.0", b"net10.0")))
-    shutil.copyfile(HERE / "Package.targets", target / "Directory.Build.targets")
 
 
 def example(manager):

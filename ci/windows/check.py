@@ -1,5 +1,6 @@
 """Build the original projects and run the offline regression suites on .NET 10."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -10,10 +11,19 @@ PROJECTS = ("OneSTools.EventLog", "OneSTools.EventLog.Exporter.Core",
 SUITES = ("CheckpointPolicy", "LiveRecovery", "Rotation", "Records", "Cluster", "Integration")
 
 
-def build(project, *options):
+def build(project):
     subprocess.run(["dotnet", "build", project, "-c", "Release", "--disable-build-servers",
                     "-m:1", "-nr:false", "-p:UseSharedCompilation=false",
-                    "-p:GeneratePackageOnBuild=false", *options], cwd=ROOT, check=True)
+                    "-p:GeneratePackageOnBuild=false"], cwd=ROOT, check=True)
+
+
+def check_service_targets():
+    for name in ("EventLogExporter", "EventLogExportersManager"):
+        path = ROOT / "Build" / "Release" / "net10.0" / (name + ".runtimeconfig.json")
+        runtime = json.loads(path.read_bytes())["runtimeOptions"]
+        if runtime["tfm"] != "net10.0":
+            raise RuntimeError(f"Unexpected target for {name}: {runtime['tfm']}")
+        print(f"Verified {name}: {runtime['tfm']}", flush=True)
 
 
 def main():
@@ -22,9 +32,10 @@ def main():
     args = parser.parse_args()
     for project in PROJECTS:
         build(project)
+    check_service_targets()
     for name in SUITES:
         project = Path("tests") / name
-        build(project, "-p:TestFramework=net10.0")
+        build(project)
         print("Running", name, flush=True)
         subprocess.run(["dotnet", project / "bin" / "Release" / "net10.0" / (name + ".dll")],
                        cwd=ROOT, timeout=120, check=True)

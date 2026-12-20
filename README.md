@@ -12,10 +12,10 @@
 ## Состав:
 |Наименование|Описание|Actions/Nuget|
 |:-----------|:-------|:------------:|
-|[OneSTools.EventLog](https://github.com/akpaevj/OneSTools.EventLog/tree/master/OneSTools.EventLog)|Библиотека для чтения журнала регистрации (старый формат, LGF и LGP файлы). Позволяет выполнять как разовое чтение данных, так и запуск в "live" режиме|[![Nuget](https://img.shields.io/nuget/v/OneSTools.EventLog)](https://www.nuget.org/packages/OneSTools.EventLog)  ![EventLog .NET 5](https://github.com/akpaevj/OneSTools.EventLog/workflows/EventLog%20.NET%205/badge.svg)|
-|[OneSTools.EventLog.Exporter.Core](https://github.com/akpaevj/OneSTools.EventLog/tree/master/OneSTools.EventLog.Exporter.Core)|Библиотека-ядро для инструментов экспорта журнала регистрации||
-|[EventLogExporter](https://github.com/akpaevj/OneSTools.EventLog/tree/master/OneSTools.EventLog.Exporter)|Служба для экспорта журнала регистрации в [ClickHouse](https://clickhouse.tech/) и [ElasticSearch](https://www.elastic.co/)|![EventLogExporter .NET 5](https://github.com/akpaevj/OneSTools.EventLog/workflows/EventLogExporter%20.NET%205/badge.svg)|
-|[EventLogExportersManager](https://github.com/akpaevj/OneSTools.EventLog/tree/master/OneSTools.EventLog.Exporter.Manager)|Служба, выполняющая роль менеджера и наблюдающая каталоги серверов на предмет появления/удаления информационных баз с автоматическим подключением/отключением экспорта их журналов регистраций||
+|[OneSTools.EventLog](./OneSTools.EventLog)|Библиотека для чтения журнала регистрации (старый формат, LGF и LGP файлы). Позволяет выполнять как разовое чтение данных, так и запуск в "live" режиме|[![Nuget](https://img.shields.io/nuget/v/OneSTools.EventLog)](https://www.nuget.org/packages/OneSTools.EventLog)  [![EventLog .NET 10](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/OneSTools.EventLog%20%28.NET%205%29.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/OneSTools.EventLog%20%28.NET%205%29.yml)|
+|[OneSTools.EventLog.Exporter.Core](./OneSTools.EventLog.Exporter.Core)|Библиотека-ядро для инструментов экспорта журнала регистрации||
+|[EventLogExporter](./OneSTools.EventLog.Exporter)|Служба для экспорта журнала регистрации в [ClickHouse](https://clickhouse.tech/) и [ElasticSearch](https://www.elastic.co/)|[![EventLogExporter .NET 10](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/OneSTools.EventLog.Exporter%20%28.NET%205%29.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/OneSTools.EventLog.Exporter%20%28.NET%205%29.yml)|
+|[EventLogExportersManager](./OneSTools.EventLog.Exporter.Manager)|Служба, выполняющая роль менеджера и наблюдающая каталоги серверов на предмет появления/удаления информационных баз с автоматическим подключением/отключением экспорта их журналов регистраций||
 
 ## Get started:
 
@@ -205,7 +205,7 @@
 ### Использование:
 Приложения можно запускать из консоли или как службы. Для автономных архивов Windows x64 2.0.0 используйте [инструкцию из комплекта](ci/windows/README.md). Установка .NET отдельно не нужна.
 
-Примеры ниже относятся к самостоятельной сборке исходных проектов. Целевая платформа служб `net5.0` сохранена для совместимости. Поддержка этой версии .NET завершена. Для запуска DLL нужна соответствующая среда выполнения и настроенный файл `appsettings.json`.
+Проекты EventLogExporter и EventLogExportersManager используют `net10.0`. Обе библиотеки сохраняют целевую платформу `netstandard2.1`. Для сборки из исходников установите SDK .NET 10 и выполните `dotnet build OneSTools.EventLog.sln -c Release`. Для запуска DLL из `Build/Release/net10.0` нужны среда выполнения .NET 10 и настроенный `appsettings.json` для выбранной службы.
 
 Для запуска приложения как службы необходимо (название службы и путь к исполняемому файлу подставить свои):</br>
 
@@ -218,7 +218,7 @@ sc create EventLogExporter binPath= "C:\elexporter\EventLogExporter.exe"
 ```
 sc start EventLogExporter
 ```
-**Linux: (на примере Ubuntu 20.04.1 LTS)**:</br>
+**Linux с systemd**</br>
 *В этом примере файлы приложения были помещены в каталог /opt/EventLogExporter*</br>
 В /etc/systemd/system создать файл eventlogexporter.service с содержимым:
 ```
