@@ -40,8 +40,13 @@ class ClickHouse:
         if host != "127.0.0.1":
             raise RuntimeError("Expected a loopback-only ClickHouse port")
         self.port = int(port)
+        self.wait_ready(action)
+
+    def wait_ready(self, action, process=None):
         deadline = time.monotonic() + 60
         while True:
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(f"ClickHouse exited before startup: {process.returncode}")
             try:
                 version = self.query("SELECT version()")
                 print(f"ClickHouse {version} ready after {action}")
@@ -134,24 +139,29 @@ class Journal:
         raise TimeoutError(f"Waiting for {self.database}, last health: {state}")
 
 
+def service_settings(db, application, journals, mode, health, port):
+    settings = dict(StorageType=1, CheckpointMode=mode, LoadArchive=False, HealthFolder=str(health),
+                    TimeZone="UTC", ReadingTimeout=1, Portion=2)
+    config = {"Exporter": settings}
+    connection = f"Host=127.0.0.1;Protocol=http;Port={port or db.port};Username=ci;Password={db.password};"
+    if application == "EventLogExporter":
+        settings["LogFolder"] = str(journals[0].folder)
+        connection += f"Database={journals[0].database};"
+    else:
+        root = journals[0].folder.parents[1]
+        entries = "".join(',{' + j.database + ',0,0,0,0,"' + j.database + '"}' for j in journals)
+        (root / "1CV8Clst.lst").write_text("{0,0,{" + str(len(journals)) + entries + "}}")
+        config["Manager"] = {"ClstFolders": [
+            {"Folder": str(root), "Templates": [{"Mask": "^ci_", "Template": "[IBNAME]"}]}]}
+    return config, connection
+
+
 @contextmanager
 def exporter(db, application, journals, mode, *, port=None, expected_exit=None):
     with tempfile.TemporaryDirectory(prefix="exporter-") as directory:
         work = Path(directory)
         health = work / "health"
-        settings = dict(StorageType=1, CheckpointMode=mode, LoadArchive=False, HealthFolder=str(health),
-                        TimeZone="UTC", ReadingTimeout=1, Portion=2)
-        config = {"Exporter": settings}
-        connection = f"Host=127.0.0.1;Protocol=http;Port={port or db.port};Username=ci;Password={db.password};"
-        if application == "EventLogExporter":
-            settings["LogFolder"] = str(journals[0].folder)
-            connection += f"Database={journals[0].database};"
-        else:
-            root = journals[0].folder.parents[1]
-            entries = "".join(',{' + j.database + ',0,0,0,0,"' + j.database + '"}' for j in journals)
-            (root / "1CV8Clst.lst").write_text("{0,0,{" + str(len(journals)) + entries + "}}")
-            config["Manager"] = {"ClstFolders": [
-                {"Folder": str(root), "Templates": [{"Mask": "^ci_", "Template": "[IBNAME]"}]}]}
+        config, connection = service_settings(db, application, journals, mode, health, port)
         (work / "appsettings.json").write_text(json.dumps(config))
         env = {key: os.environ[key] for key in ("PATH", "DOTNET_ROOT", "LANG") if key in os.environ}
         env.update(HOME=directory, ClickHouse__ConnectionString=connection, Logging__LogLevel__Default="Warning")

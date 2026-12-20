@@ -45,3 +45,6 @@ jobs:
 
       - name: Start and stop both applications as Windows services
         run: python ci/windows/test_services.py
+
+      - name: Verify automatic SCM recovery during ClickHouse inserts
+        run: python -u ci/windows/test_recovery.py

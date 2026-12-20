@@ -39,7 +39,17 @@ def hold_inserts(link, stages, *, discard):
         release.set()
 
 
-def crash(db, link, streams, segment):
+def kill_children(processes, segment):
+    # Only the Popen children created by this run.
+    for process in processes:
+        process.kill()
+    for process in processes:
+        if process.wait(timeout=10) != -signal.SIGKILL:
+            raise RuntimeError(f"Unexpected exit for PID {process.pid}: {process.returncode}")
+        print(f"SIGKILL confirmed: PID={process.pid} segment={segment}")
+
+
+def crash(db, link, streams, segment, *, terminate=kill_children):
     # The manager has one committed and one uncommitted stream. Swap them on the second kill.
     committed = {"ci_beta"} if segment == 1 else {"ci_single", "ci_alpha"}
     stages = {name: "lost-reply" if name in committed else "before-send" for name in link.targets}
@@ -55,22 +65,28 @@ def crash(db, link, streams, segment):
                 raise RuntimeError(f"INSERT no longer pending: {state}")
             journal.verify(db, "held " + stages[journal.database], through=stored[journal])
 
-        # Kill only the two Popen children created by this run, before releasing any socket.
         processes = {process for process, _ in streams.values()}
         if len(processes) != 2:
             raise RuntimeError("Expected one exporter and one manager")
-        for process in processes:
-            process.kill()
-        for process in processes:
-            if process.wait(timeout=10) != -signal.SIGKILL:
-                raise RuntimeError(f"Unexpected exit for PID {process.pid}: {process.returncode}")
-            print(f"SIGKILL confirmed: PID={process.pid} segment={segment}")
+        terminate(processes, segment)
 
     for journal in streams:
         journal.verify(db, "after kill", through=stored[journal])
         journal.append(segment, 2)
         journal.append(segment + 1, 2)
     return stored
+
+
+def check_positions(streams, stored):
+    for journal, owner in streams.items():
+        state = journal.status(*owner)
+        if not state or state["State"] != "reading":
+            raise RuntimeError(f"Unexpected startup status: {state}")
+        if stored:
+            position = state["Id"], state["FileName"], state["Offset"]
+            if position != journal.expected[stored[journal] - 1][:3]:
+                raise RuntimeError(f"Wrong restored checkpoint: {state}")
+            print(f"Restored {journal.database} PID={state['Pid']} at {position}")
 
 
 @contextmanager
@@ -91,15 +107,7 @@ def running_services(db, link, services, stored, pids, *, expect_crash):
                 for journal in sources:
                     streams[journal] = owner
             wait()
-            for journal, owner in streams.items():
-                state = journal.status(*owner)
-                if not state or state["State"] != "reading":
-                    raise RuntimeError(f"Unexpected startup status: {state}")
-                if stored:
-                    position = state["Id"], state["FileName"], state["Offset"]
-                    if position != journal.expected[stored[journal] - 1][:3]:
-                        raise RuntimeError(f"Wrong restored checkpoint: {state}")
-                    print(f"Restored {journal.database} PID={state['Pid']} at {position}")
+            check_positions(streams, stored)
         yield streams
 
 
