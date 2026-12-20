@@ -1,6 +1,7 @@
 # Инструменты для чтения и экспорта журнала регистрации 1С
 
 [![Проверка служб Windows x64](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml)
+[![Выгрузка и перезапуск с ClickHouse](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml)
 
 **Версия форка 2.0.0.** В [инструкции для Windows x64](ci/windows/README.md) описаны обе автономные сборки с .NET 10, обновление и проверка выгрузки. Версию конкретного ZIP можно сверить по `BUILD.json`.
 
@@ -240,6 +241,25 @@ systemctl daemon-reload
 ```
 systemctl start eventlogexporter.service
 ```
+
+### Проверка выгрузки в ClickHouse
+
+При отправке изменений в `master` форка и в запросах на слияние в эту ветку [GitHub Actions](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml) запускает обе программы с временным сервером ClickHouse 25.8. Одиночный экспортёр читает один синтетический журнал, менеджер — два с разными позициями.
+
+1. Первый запуск в режиме `Validate` заполняет пустые базы из двух сегментов LGP. У событий совпадает время, а в разных файлах встречаются одинаковые смещения.
+2. Пока программы остановлены, тест дописывает второй сегмент и создаёт третий. После запуска в режиме `Require` программы должны догрузить только новые записи.
+3. Тест перезапускает контейнер ClickHouse с сохранением данных. Обе программы снова стартуют в режиме `Require`. Тест сверяет восстановленные позиции, проверяет отсутствие повторной выгрузки и дописывает по одному событию в работающие журналы.
+
+После каждой остановки тест сравнивает строки `EventLogItems` с исходными событиями по имени файла, байтовому смещению, `Id`, комментарию и виду события. Повтор пары `(FileName, EndPosition)` или `Id` в одной базе завершает проверку с ошибкой.
+
+Для локального запуска на Linux или macOS нужны .NET SDK 10.0.405, Python 3 и локальный Docker. Из корня проекта выполните
+
+```sh
+dotnet build OneSTools.EventLog.sln -c Release -m:1 -p:GeneratePackageOnBuild=false
+python3 -u ci/clickhouse.py
+```
+
+Сценарий открывает случайный порт на `127.0.0.1`, генерирует одноразовый пароль и удаляет свой контейнер вместе с тестовыми данными при завершении. Рабочие настройки подключения не нужны.
 
 ### Исторические результаты тестирования
 

@@ -1,0 +1,38 @@
+name: ClickHouse export and restart
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  clickhouse:
+    name: Verify export, restart and duplicate detection
+    if: github.repository == 'YADeM/OneSTools.EventLog'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SDK_VERSION: '10.0.405'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ env.SDK_VERSION }}
+
+      - name: Build both services
+        run: |
+          dotnet new globaljson --sdk-version "$SDK_VERSION" --roll-forward disable
+          dotnet --version
+          dotnet build OneSTools.EventLog.sln -c Release -m:1 -p:GeneratePackageOnBuild=false
+
+      - name: Export synthetic logs to ClickHouse and verify every checkpoint
+        run: python3 -u ci/clickhouse.py
