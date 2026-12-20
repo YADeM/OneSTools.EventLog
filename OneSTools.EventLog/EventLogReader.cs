@@ -1,8 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
-using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
+
+[assembly: InternalsVisibleTo("OneSTools.EventLog.Exporter.Core")]
 
 namespace OneSTools.EventLog
 {
@@ -12,15 +15,25 @@ namespace OneSTools.EventLog
     public class EventLogReader : IDisposable
     {
         private readonly EventLogReaderSettings _settings;
+        private readonly IDictionary<string, long> _closed;
+        private readonly Action<string> _report;
+        private readonly Stopwatch _lastScan = new Stopwatch();
+        private readonly object _progressLock = new object();
+        private (string FileName, long EndPosition, long Id) _filtered;
+        private volatile bool _waitingForRotation;
         private bool _disposedValue;
         private LgfReader _lgfReader;
-        private ManualResetEvent _lgpChangedCreated;
-        private FileSystemWatcher _lgpFilesWatcher;
         private LgpReader _lgpReader;
 
         public EventLogReader(EventLogReaderSettings settings)
+            : this(settings, new Dictionary<string, long>(), Console.Error.WriteLine) { }
+
+        internal EventLogReader(EventLogReaderSettings settings, IDictionary<string, long> closed,
+            Action<string> report)
         {
             _settings = settings;
+            _closed = closed;
+            _report = report;
 
             _lgfReader = new LgfReader(Path.Combine(_settings.LogFolder, "1Cv8.lgf"));
             _lgfReader.SetPosition(settings.LgfStartPosition);
@@ -29,7 +42,7 @@ namespace OneSTools.EventLog
             {
                 var file = Path.Combine(_settings.LogFolder, settings.LgpFileName);
 
-                _lgpReader = new LgpReader(file, settings.TimeZone, _lgfReader, settings.SkipEventsBeforeDate);
+                _lgpReader = OpenSegment(file);
                 _lgpReader.SetPosition(settings.LgpStartPosition);
             }
         }
@@ -37,7 +50,23 @@ namespace OneSTools.EventLog
         /// <summary>
         ///     Current reader's "lgp" file name
         /// </summary>
-        public string LgpFileName => _lgpReader.LgpFileName;
+        public string LgpFileName => _lgpReader?.LgpFileName ?? string.Empty;
+
+        internal bool WaitingForRotation => _waitingForRotation;
+
+        internal (string FileName, long EndPosition, long Id) Filtered
+        {
+            get { lock (_progressLock) return _filtered; }
+        }
+
+        private LgpReader OpenSegment(string path) =>
+            new LgpReader(path, _settings.TimeZone, _lgfReader, _settings.SkipEventsBeforeDate)
+            {
+                Filtered = end =>
+                {
+                    lock (_progressLock) _filtered = (LgpFileName, end, _settings.ItemId);
+                }
+            };
 
         public void Dispose()
         {
@@ -54,132 +83,113 @@ namespace OneSTools.EventLog
         /// <returns></returns>
         public EventLogItem ReadNextEventLogItem(CancellationToken cancellationToken = default)
         {
-            if (_lgpReader == null)
-                SetNextLgpReader();
-
-            if (_settings.LiveMode && _lgpFilesWatcher == null)
-                StartLgpFilesWatcher();
-
-            EventLogItem item = null;
-
+            Stopwatch elapsed = null;
             while (!cancellationToken.IsCancellationRequested)
             {
+                if (_disposedValue) throw new ObjectDisposedException(nameof(EventLogReader));
+
+                EventLogItem item;
                 try
                 {
-                    item = _lgpReader.ReadNextEventLogItem(cancellationToken);
+                    item = ReadAcrossSegments(cancellationToken);
                 }
-                catch (ObjectDisposedException)
+                catch (EventLogReaderTimeoutException)
                 {
-                    item = null;
-                    _lgpReader = null;
-                    break;
+                    // A partial record belongs to this segment, even if a newer LGP already exists.
+                    WaitForData(elapsed ??= Stopwatch.StartNew(), cancellationToken);
+                    if (!_settings.LiveMode) throw;
+                    continue;
                 }
 
-                if (item == null)
+                if (item != null)
                 {
-                    var newReader = SetNextLgpReader();
-
-                    if (_settings.LiveMode)
-                    {
-                        if (!newReader)
-                        {
-                            _lgpChangedCreated.Reset();
-
-                            var waitHandle = WaitHandle.WaitAny(
-                                new[] {_lgpChangedCreated, cancellationToken.WaitHandle}, _settings.ReadingTimeout);
-
-                            if (_settings.ReadingTimeout != Timeout.Infinite && waitHandle == WaitHandle.WaitTimeout)
-                                throw new EventLogReaderTimeoutException();
-
-                            _lgpChangedCreated.Reset();
-                        }
-                    }
-                    else
-                    {
-                        if (!newReader)
-                            break;
-                    }
+                    item.Id = checked(++_settings.ItemId);
+                    return item;
                 }
-                else
-                {
-                    _settings.ItemId++;
-                    item.Id = _settings.ItemId;
 
-                    break;
-                }
+                if (!_settings.LiveMode) return null;
+                WaitForData(elapsed ??= Stopwatch.StartNew(), cancellationToken);
             }
 
-            return item;
+            return null;
         }
 
-        private bool SetNextLgpReader()
+        // Recheck the directory even if the filesystem drops a change notification.
+        private void WaitForData(Stopwatch elapsed, CancellationToken token)
         {
-            var currentReaderLastWriteDateTime = DateTime.MinValue;
+            const int pollInterval = 1000;
+            int timeout = _settings.ReadingTimeout;
+            long remaining = timeout == Timeout.Infinite ? pollInterval : timeout - elapsed.ElapsedMilliseconds;
+            if (remaining <= 0) throw new EventLogReaderTimeoutException();
+            // The caller probes again after the wait, including at the deadline.
+            token.WaitHandle.WaitOne((int)Math.Min(pollInterval, remaining));
+        }
 
-            if (_lgpReader != null)
-                currentReaderLastWriteDateTime = new FileInfo(_lgpReader.LgpPath).LastWriteTime;
-            else if(_settings.SkipEventsBeforeDate != DateTime.MinValue)
-                currentReaderLastWriteDateTime = _settings.SkipEventsBeforeDate.AddSeconds(-1);
+        private EventLogItem ReadAcrossSegments(CancellationToken token)
+        {
+            // Scan before the first read on reconnect. A damaged current LGP
+            // may fail every attempt before the periodic scan gets a chance.
+            if (_closed.Count > 0 && (!_lastScan.IsRunning || _lastScan.ElapsedMilliseconds >= 30000))
+                FindNextFile();
 
-            var filesDateTime = new List<(string, DateTime)>();
+            while (!token.IsCancellationRequested)
+            {
+                var item = _lgpReader?.ReadNextEventLogItem(token);
+                if (item != null) return item;
+                string next = FindNextFile();
+                if (next == null) return null;
 
-            var files = Directory.GetFiles(_settings.LogFolder, "*.lgp");
-
-            foreach (var file in files)
                 if (_lgpReader != null)
                 {
-                    if (_lgpReader.LgpPath != file)
-                        filesDateTime.Add((file, new FileInfo(file).LastWriteTime));
+                    // Creation of the next LGP can precede the last append to the current
+                    // one. Recheck both the candidate and EOF before retiring the old handle.
+                    if (_settings.LiveMode)
+                    {
+                        _waitingForRotation = true;
+                        try { if (token.WaitHandle.WaitOne(100)) return null; }
+                        finally { _waitingForRotation = false; }
+                    }
+                    next = FindNextFile();
+                    if (next == null) return null;
+                    item = _lgpReader.ReadNextEventLogItem(token);
+                    if (item != null) return item;
+                    if (new FileInfo(_lgpReader.LgpPath).Length != _lgpReader.Position)
+                        throw new IOException("LGP length changed at the segment boundary.");
+
+                    _closed[LgpFileName] = _lgpReader.Position;
+                    _lgpReader.Dispose();
                 }
-                else
-                {
-                    filesDateTime.Add((file, new FileInfo(file).LastWriteTime));
-                }
 
-            var orderedFiles = filesDateTime.OrderBy(c => c.Item2).ToList();
-
-            var (item1, _) = orderedFiles.FirstOrDefault(c => c.Item2 > currentReaderLastWriteDateTime);
-
-            if (string.IsNullOrEmpty(item1))
-            {
-                return false;
+                _lgpReader = OpenSegment(next);
             }
-
-            _lgpReader?.Dispose();
-            _lgpReader = null;
-
-            _lgpReader = new LgpReader(item1, _settings.TimeZone, _lgfReader, _settings.SkipEventsBeforeDate);
-
-            return true;
+            return null;
         }
 
-        private void StartLgpFilesWatcher()
+        private string FindNextFile()
         {
-            _lgpChangedCreated = new ManualResetEvent(false);
-
-            _lgpFilesWatcher = new FileSystemWatcher(_settings.LogFolder, "*.lgp")
+            FileInfo next = null;
+            string current = LgpFileName;
+            foreach (var file in new DirectoryInfo(_settings.LogFolder).EnumerateFiles("*.lgp"))
             {
-                NotifyFilter = NotifyFilters.CreationTime | NotifyFilters.LastWrite | NotifyFilters.Size
-            };
-            _lgpFilesWatcher.Changed += LgpFilesWatcher_Event;
-            _lgpFilesWatcher.Created += LgpFilesWatcher_Event;
-            _lgpFilesWatcher.EnableRaisingEvents = true;
-        }
+                int order = string.CompareOrdinal(file.Name, current);
+                if (order > 0 && (next == null || string.CompareOrdinal(file.Name, next.Name) < 0))
+                    next = file;
 
-        private void LgpFilesWatcher_Event(object sender, FileSystemEventArgs e)
-        {
-            if (e.ChangeType == WatcherChangeTypes.Created || e.ChangeType == WatcherChangeTypes.Changed)
-                _lgpChangedCreated.Set();
+                if (order < 0 && _closed.TryGetValue(file.Name, out var end) && file.Length != end)
+                {
+                    _report($"Closed LGP {file.Name} changed from {end} to {file.Length} bytes. " +
+                        "Check the affected range manually. The reader will not rewind.");
+                    _closed[file.Name] = file.Length;
+                }
+            }
+            _lastScan.Restart();
+            return next?.FullName;
         }
 
         protected virtual void Dispose(bool disposing)
         {
             if (!_disposedValue)
             {
-                _lgpFilesWatcher?.Dispose();
-                _lgpFilesWatcher = null;
-                _lgpChangedCreated?.Dispose();
-                _lgpChangedCreated = null;
                 _lgfReader?.Dispose();
                 _lgfReader = null;
                 _lgpReader?.Dispose();

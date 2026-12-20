@@ -17,6 +17,7 @@ OUT = ROOT / "artifacts"
 PROJECT = "OneSTools.EventLog.Exporter"
 SERVICES = {PROJECT: "EventLogExporter", PROJECT + ".Manager": "EventLogExportersManager"}
 SDK = "10.0.405"
+VERSION = "2.0.0"
 
 
 def git(*args):
@@ -149,6 +150,11 @@ def package(stage, project, name, sha, build):
     version = runtime["includedFrameworks"][0]["version"]
     if runtime["tfm"] != "net10.0" or not version.startswith("10.0."):
         raise RuntimeError("Unexpected runtime")
+    deps = json.loads((dest / (name + ".deps.json")).read_bytes())
+    projects = {key for key, entry in deps["libraries"].items() if entry["type"] == "project"}
+    expected = {project + "/" + VERSION for project in (name, "OneSTools.EventLog", PROJECT + ".Core")}
+    if projects != expected:
+        raise RuntimeError("Unexpected project versions in " + name + ": " + str(sorted(projects)))
     exe = (dest / (name + ".exe")).read_bytes()
     if exe[:2] != b"MZ" or exe[struct.unpack_from("<I", exe, 60)[0]:][:6] != b"PE\0\0\x64\x86":
         raise RuntimeError("Expected x64 Windows PE")
@@ -163,36 +169,37 @@ def package(stage, project, name, sha, build):
     shutil.copyfile(HERE / "Service.ps1", dest / "Service.ps1")
     (dest / "appsettings.example.json").write_text(
         json.dumps(example(manager), indent=2) + "\n", encoding="utf-8")
-    info = dict(application=name, repository="YADeM/OneSTools.EventLog", source=sha,
+    info = dict(application=name, version=VERSION, self_contained=True,
+                repository="YADeM/OneSTools.EventLog", source=sha,
                 build=build, sdk=SDK, runtime=version, platform="win-x64",
                 actions_run=os.environ.get("GITHUB_RUN_ID"))
     (dest / "BUILD.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     files = sorted(path for path in dest.rglob("*") if path.is_file())
     manifest = "".join(digest(p) + "  " + p.relative_to(dest).as_posix() + "\n" for p in files)
     (dest / "SHA256SUMS.txt").write_bytes(manifest.encode("utf-8"))
-    archive = OUT / (name + "-win-x64-" + sha[:7] + ".zip")
+    archive = OUT / (name + "-win-x64-" + VERSION + "-" + sha[:7] + ".zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path in files + [dest / "SHA256SUMS.txt"]:
             z.write(path, path.relative_to(dest).as_posix())
     with zipfile.ZipFile(archive) as z:
         test = stage / ("verify-" + name)
-        if b"\r" in z.read("SHA256SUMS.txt"):
-            raise RuntimeError("Checksum files require LF line endings")
+        if z.read("SHA256SUMS.txt") != manifest.encode("utf-8") or "\r" in manifest:
+            raise RuntimeError("Invalid checksum manifest")
         z.extractall(test)
         for file in files:
             if digest(test / file.relative_to(dest)) != digest(file):
                 raise RuntimeError("Checksum mismatch for " + file.name)
         if os.name == "nt":
             smoke_windows(test, name, manager)
-    print("Verified", archive.name, version, len(files), "files")
+    print("Verified", archive.name, "runtime", version, len(files), "files")
     return digest(archive) + "  " + archive.name + "\n"
 
 
 def main():
     if subprocess.check_output(["dotnet", "--version"], text=True).strip() != SDK:
         raise RuntimeError("Use .NET SDK " + SDK)
-    paths = ["OneSTools.EventLog*", "tests/CheckpointPolicy", "tests/LiveRecovery"]
-    if git("status", "--porcelain", "--", *paths):
+    paths = ["OneSTools.EventLog*", "tests"]
+    if git("status", "--porcelain", "--", *paths, "ci/windows", ".github/workflows/fork-windows.yml", "LICENSE"):
         raise RuntimeError("Build from a clean source tree")
     sha = git("log", "-1", "--format=%H", "--", *paths)
     if not sha:

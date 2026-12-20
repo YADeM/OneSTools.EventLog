@@ -31,21 +31,8 @@ jobs:
       - name: Select the SDK
         run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward disable
 
-      - name: Build original library and services
-        run: |
-          foreach ($project in 'OneSTools.EventLog','OneSTools.EventLog.Exporter','OneSTools.EventLog.Exporter.Manager') {
-            dotnet build $project -c Release -p:GeneratePackageOnBuild=false
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Test checkpoint policy and rotated LGP
-        run: dotnet run --project tests/CheckpointPolicy -c Release -p:TestFramework=net10.0
-
-      - name: Test live recovery, lost INSERT reply and stalled journal
-        run: dotnet run --project tests/LiveRecovery -c Release -p:GeneratePackageOnBuild=false
-
-      - name: Publish standalone Windows executables and test both ZIPs
-        run: python ci/windows/package.py
+      - name: Build original projects, run all tests and verify both standalone ZIPs
+        run: python ci/windows/check.py --package
 
       - name: Upload manager for multiple databases
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

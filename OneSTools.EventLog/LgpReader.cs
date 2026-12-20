@@ -11,23 +11,25 @@ namespace OneSTools.EventLog
     internal class LgpReader : IDisposable
     {
         private readonly DateTimeZone _timeZone;
-        private BracketsListReader _bracketsReader;
+        private LgpRecordReader _records;
         private bool _disposedValue;
         private FileStream _fileStream;
-        private LgfReader _lgfReader;
-        private FileSystemWatcher _lgpFileWatcher;
-        private DateTime _skipEventsBeforeDate;
+        private readonly LgfReader _lgfReader;
+        private readonly DateTime _skipEventsBeforeDate;
 
         public LgpReader(string lgpPath, DateTimeZone timeZone, LgfReader lgfReader, DateTime skipEventsBeforeDate)
         {
             LgpPath = lgpPath;
+            LgpFileName = Path.GetFileName(lgpPath);
             _timeZone = timeZone;
             _lgfReader = lgfReader;
             _skipEventsBeforeDate = skipEventsBeforeDate;
         }
 
         public string LgpPath { get; }
-        public string LgpFileName => Path.GetFileName(LgpPath);
+        internal long Position => _records.Position;
+        public string LgpFileName { get; }
+        internal Action<long> Filtered { get; set; }
 
         public void Dispose()
         {
@@ -40,182 +42,194 @@ namespace OneSTools.EventLog
             if (_disposedValue)
                 throw new ObjectDisposedException(nameof(LgpReader));
 
-            InitializeStreams();
+            if (_records == null) SetPosition(0);
 
-            return ReadEventLogItemData(cancellationToken);
+            while (_records.Read(cancellationToken))
+            {
+                var item = ReadRecord(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (item != null) item.LgfEndPosition = _lgfReader.GetPosition();
+                _records.Advance();
+                if (item != null) return item;
+                Filtered?.Invoke(Position);
+            }
+            return null;
         }
 
         public void SetPosition(long position)
         {
-            InitializeStreams();
-
-            _bracketsReader.Position = position;
+            if (_disposedValue) throw new ObjectDisposedException(nameof(LgpReader));
+            _fileStream ??= new FileStream(LgpPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            _records = new LgpRecordReader(_fileStream, position);
         }
 
-        private void InitializeStreams()
+        private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static readonly DateTime LatestDate = Epoch.AddSeconds(uint.MaxValue);
+
+        private DateTime? StoredTime(DateTime local)
         {
-            if (_fileStream is null)
+            // DateTime('UTC') stores unsigned seconds since 1970.
+            if (local.Year < 1969 || local.Year > 2106) return null;
+            var utc = _timeZone.ToUtc(local);
+            return utc >= Epoch && utc <= LatestDate ? utc : (DateTime?)null;
+        }
+
+        private DateTime? EventTime(string timestamp) =>
+            DateTime.TryParseExact(timestamp, "yyyyMMddHHmmss", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out DateTime local) ? StoredTime(local) : null;
+
+        private EventLogItem Error(string reason, DateTime? utc, CancellationToken token)
+        {
+            _records.ConfirmBoundary(token);
+            string replacement = "";
+            if (utc == null)
             {
-                if (!File.Exists(LgpPath))
-                    throw new Exception($"Cannot find lgp file by path {LgpPath}");
-
-                _lgpFileWatcher = new FileSystemWatcher(Path.GetDirectoryName(LgpPath)!, "*.lgp")
-                {
-                    NotifyFilter = NotifyFilters.CreationTime | NotifyFilters.LastWrite | NotifyFilters.FileName |
-                                   NotifyFilters.Attributes
-                };
-                _lgpFileWatcher.Deleted += LgpFileWatcher_Deleted;
-                _lgpFileWatcher.EnableRaisingEvents = true;
-
-                _fileStream = new FileStream(LgpPath, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
-                _bracketsReader = new BracketsListReader(_fileStream);
+                utc = EventTime(Path.GetFileNameWithoutExtension(LgpFileName));
+                replacement = utc.HasValue ? " date=FileName" : " date=UnixEpoch";
             }
-        }
-
-        private void LgpFileWatcher_Deleted(object sender, FileSystemEventArgs e)
-        {
-            if (e.ChangeType == WatcherChangeTypes.Deleted && LgpPath == e.FullPath) Dispose();
-        }
-
-        private (StringBuilder Data, long EndPosition) ReadNextEventLogItemData()
-        {
-            var data = _bracketsReader.NextNodeAsStringBuilder();
-
-            return (data, _bracketsReader.Position);
-        }
-
-        private EventLogItem ReadEventLogItemData(CancellationToken cancellationToken = default)
-        {
-            while (true)
+            return new EventLogItem
             {
-                var (data, endPosition) = ReadNextEventLogItemData();
-                if (data.Length == 0)
-                    return null;
-
-                var eventLogItem = ParseEventLogItemData(data, endPosition, cancellationToken);
-                if (eventLogItem != null)
-                    return eventLogItem;
-            }
+                DateTime = utc ?? Epoch,
+                TransactionDateTime = Epoch,
+                FileName = LgpFileName,
+                EndPosition = Position,
+                Event = "EventLogExporter.ReadError",
+                Severity = "Ошибка",
+                Comment = $"code={reason} start={_records.Start} end={Position}{replacement}"
+            };
         }
 
-        private EventLogItem ParseEventLogItemData(StringBuilder eventLogItemData, long endPosition,
-            CancellationToken cancellationToken = default)
+        private EventLogItem ReadRecord(CancellationToken token)
         {
-            var parsedData = BracketsParser.ParseBlock(eventLogItemData);
-
-            DateTime dateTime = default;
+            var utc = EventTime(_records.Timestamp);
+            if (utc < _skipEventsBeforeDate)
+            {
+                _records.ConfirmBoundary(token);
+                return null;
+            }
+            if (_records.Error != null) return Error(_records.Error, utc, token);
+            EventLogItem item;
+            BracketsNode data;
             try
             {
-                dateTime = _timeZone.ToUtc(DateTime.ParseExact(parsedData[0], "yyyyMMddHHmmss",
-                    CultureInfo.InvariantCulture));
+                if (!utc.HasValue) return Error("InvalidRecord", null, token);
+                data = new LgpRecordParser(_records.Content(token), token).Parse();
+                item = ParseFields(data, utc.Value);
             }
-            catch
+            catch (Exception ex) when (ex is FormatException || ex is OverflowException ||
+                                       ex is ArgumentOutOfRangeException || ex is DecoderFallbackException)
             {
-                dateTime = DateTime.MinValue;
+                return Error("InvalidRecord", utc, token);
             }
 
-            if (dateTime < _skipEventsBeforeDate)
-                return null;
-
-            var eventLogItem = new EventLogItem
-            {
-                DateTime = dateTime,
-                TransactionStatus = GetTransactionPresentation(parsedData[1]),
-                FileName = LgpFileName,
-                EndPosition = endPosition,
-                LgfEndPosition = _lgfReader.GetPosition()
-            };
-
-            var transactionData = parsedData[2];
-            eventLogItem.TransactionNumber = Convert.ToInt64(transactionData[1], 16);
-
-            var transactionDate = new DateTime().AddSeconds(Convert.ToInt64(transactionData[0], 16) / 10000);
-            eventLogItem.TransactionDateTime = transactionDate == DateTime.MinValue
-                ? transactionDate
-                : _timeZone.ToUtc(transactionDate);
-
-            var (value, uuid) = _lgfReader.GetReferencedObjectValue(ObjectType.Users, parsedData[3], cancellationToken);
-            eventLogItem.UserUuid = uuid;
-            eventLogItem.User = value;
-
-            eventLogItem.Computer = _lgfReader.GetObjectValue(ObjectType.Computers, parsedData[4], cancellationToken);
-
-            var application = _lgfReader.GetObjectValue(ObjectType.Applications, parsedData[5], cancellationToken);
-            eventLogItem.Application = GetApplicationPresentation(application);
-
-            eventLogItem.Connection = parsedData[6];
-
-            var ev = _lgfReader.GetObjectValue(ObjectType.Events, parsedData[7], cancellationToken);
-            eventLogItem.Event = GetEventPresentation(ev);
-
-            var severity = (string)parsedData[8];
-            eventLogItem.Severity = GetSeverityPresentation(severity);
-
-            eventLogItem.Comment = parsedData[9];
-
-            (value, uuid) = _lgfReader.GetReferencedObjectValue(ObjectType.Metadata, parsedData[10], cancellationToken);
-            eventLogItem.MetadataUuid = uuid;
-            eventLogItem.Metadata = value;
-
-            eventLogItem.Data = GetData(parsedData[11]).Trim();
-            eventLogItem.DataPresentation = parsedData[12];
-            eventLogItem.Server = _lgfReader.GetObjectValue(ObjectType.Servers, parsedData[13], cancellationToken);
-
-            var mainPort = _lgfReader.GetObjectValue(ObjectType.MainPorts, parsedData[14], cancellationToken);
-            if (mainPort != "")
-                eventLogItem.MainPort = int.Parse(mainPort);
-
-            var addPort = _lgfReader.GetObjectValue(ObjectType.AddPorts, parsedData[15], cancellationToken);
-            if (addPort != "")
-                eventLogItem.AddPort = int.Parse(addPort);
-
-            eventLogItem.Session = parsedData[16];
-
-            return eventLogItem;
+            // LGF failures must be retried, never converted into a skipped LGP row.
+            ResolveReferences(item, data, token);
+            return item;
         }
 
-        private static string GetData(BracketsNode node)
+        private static string Value(BracketsNode node, int index)
         {
-            var dataType = (string)node[0];
+            if (index >= node.Count || !node[index].IsValueNode) throw new FormatException();
+            return node[index].Text;
+        }
 
-            switch (dataType)
+        private static long Hex(string value)
+        {
+            if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) value = value.Substring(2);
+            return long.Parse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+        }
+
+        private EventLogItem ParseFields(BracketsNode data, DateTime utc)
+        {
+            if (data.Count < 17 || data[2].IsValueNode || data[11].IsValueNode) throw new FormatException();
+            var transaction = data[2];
+            long time = Hex(Value(transaction, 0));
+            if (time < 0) throw new FormatException();
+            var local = DateTime.MinValue.AddSeconds(time / 10000);
+            var transactionUtc = local == DateTime.MinValue ? local : StoredTime(local) ?? throw new FormatException();
+            var result = new EventLogItem
             {
-                case "R": // Reference
-                    return node[1];
-                case "U": // Undefined
-                    return "";
-                case "S": // String
-                    return node[1];
-                case "B": // Boolean
-                    return (string)node[1] == "0" ? "false" : "true";
-                case "P": // Complex data
-                    var str = new StringBuilder();
+                DateTime = utc,
+                FileName = LgpFileName,
+                EndPosition = Position,
+                TransactionStatus = GetTransactionPresentation(Value(data, 1)),
+                TransactionNumber = Hex(Value(transaction, 1)),
+                TransactionDateTime = transactionUtc,
+                Connection = long.Parse(Value(data, 6), CultureInfo.InvariantCulture),
+                Severity = GetSeverityPresentation(Value(data, 8)),
+                Comment = Value(data, 9),
+                DataPresentation = Value(data, 12),
+                Session = long.Parse(Value(data, 16), CultureInfo.InvariantCulture)
+            };
+            var text = new StringBuilder();
+            AppendData(text, data[11]);
+            result.Data = text.ToString().Trim();
+            foreach (int i in ReferenceFields)
+                if (!int.TryParse(Value(data, i), NumberStyles.Integer, CultureInfo.InvariantCulture, out int id) || id < 0)
+                    throw new FormatException();
+            return result;
+        }
 
-                    var subDataNode = node[1];
+        private static readonly int[] ReferenceFields = { 3, 4, 5, 7, 10, 13, 14, 15 };
 
-                    //var subDataType = (int)subDataNode[0];
-                    // What's known (subDataNode):
-                    // 1 - additional data of "Authentication (Windows auth) in thin or thick client"
-                    // 2 - additional data of "Authentication in COM connection" event
-                    // 6 - additional data of "Authentication in thin or thick client" event
-                    // 11 - additional data of "Access denied" event
+        private void ResolveReferences(EventLogItem item, BracketsNode data, CancellationToken token)
+        {
+            string Lookup(ObjectType type, int index)
+            {
+                var value = _lgfReader.GetObjectValue(type, data[index], token);
+                token.ThrowIfCancellationRequested();
+                return value ?? throw new InvalidDataException("Missing LGF reference.");
+            }
+            (string, string) Referenced(ObjectType type, int index)
+            {
+                var pair = _lgfReader.GetReferencedObjectValue(type, data[index], token);
+                token.ThrowIfCancellationRequested();
+                if (pair.Value == null) throw new InvalidDataException("Missing LGF reference.");
+                return pair;
+            }
 
-                    // I hope this is temporarily method
-                    var subDataCount = subDataNode.Count - 1;
+            (item.User, item.UserUuid) = Referenced(ObjectType.Users, 3);
+            item.Computer = Lookup(ObjectType.Computers, 4);
+            item.Application = GetApplicationPresentation(Lookup(ObjectType.Applications, 5));
+            item.Event = GetEventPresentation(Lookup(ObjectType.Events, 7));
+            (item.Metadata, item.MetadataUuid) = Referenced(ObjectType.Metadata, 10);
+            item.Server = Lookup(ObjectType.Servers, 13);
+            var main = Lookup(ObjectType.MainPorts, 14);
+            var add = Lookup(ObjectType.AddPorts, 15);
+            if (main != "") item.MainPort = int.Parse(main, CultureInfo.InvariantCulture);
+            if (add != "") item.AddPort = int.Parse(add, CultureInfo.InvariantCulture);
+        }
 
-                    if (subDataCount > 0)
-                        for (var i = 1; i <= subDataCount; i++)
-                        {
-                            var value = GetData(subDataNode[i]);
-
-                            if (value != string.Empty)
-                                str.AppendLine($"Item {i}: {value}");
-                        }
-
-                    return str.ToString();
-                default:
-                    return "";
+        private static void AppendData(StringBuilder text, BracketsNode node)
+        {
+            switch (Value(node, 0))
+            {
+                case "R":
+                case "S":
+                    text.Append(Value(node, 1));
+                    break;
+                case "B":
+                    text.Append(Value(node, 1) switch
+                    {
+                        "0" => "false",
+                        "1" => "true",
+                        _ => throw new FormatException()
+                    });
+                    break;
+                case "P":
+                    var items = node[1];
+                    if (items.IsValueNode) throw new FormatException();
+                    for (int i = 1; i < items.Count; i++)
+                    {
+                        int start = text.Length;
+                        text.Append($"Item {i}: ");
+                        int prefix = text.Length;
+                        AppendData(text, items[i]);
+                        if (text.Length == prefix) text.Length = start;
+                        else text.AppendLine();
+                    }
+                    break;
             }
         }
 
@@ -302,6 +316,7 @@ namespace OneSTools.EventLog
                 "_$InfoBase$_.DBConfigExtensionUpdateError" =>
                     "Информационная база.Ошибка изменения расширения конфигурации",
                 "_$InfoBase$_.DBConfigUpdate" => "Информационная база.Изменение конфигурации базы данных",
+                "_$InfoBase$_.DBConfigUpdateError" => "Информационная база.Ошибка изменения конфигурации базы данных",
                 "_$InfoBase$_.DBConfigUpdateStart" => "Информационная база.Запуск обновления конфигурации базы данных",
                 "_$InfoBase$_.DumpError" => "Информационная база.Ошибка выгрузки в файл",
                 "_$InfoBase$_.DumpFinish" => "Информационная база.Окончание выгрузки в файл",
@@ -338,10 +353,13 @@ namespace OneSTools.EventLog
                 "_$InfoBase$_.TARInfo" => "Тестирование и исправление.Сообщение",
                 "_$InfoBase$_.TARMess" => "Тестирование и исправление.Предупреждение",
                 "_$Job$_.Cancel" => "Фоновое задание.Отмена",
+                "_$Job$_.Error" => "Фоновое задание.Ошибка выполнения",
                 "_$Job$_.Fail" => "Фоновое задание.Ошибка выполнения",
+                "_$Job$_.Finish" => "Фоновое задание.Успешное завершение",
                 "_$Job$_.Start" => "Фоновое задание.Запуск",
                 "_$Job$_.Succeed" => "Фоновое задание.Успешное завершение",
                 "_$Job$_.Terminate" => "Фоновое задание.Принудительное завершение",
+                "_$Licensing$_.ConfigUpdate" => "Лицензирование.Обновление конфигурации",
                 "_$OpenIDProvider$_.NegativeAssertion" => "Провайдер OpenID.Отклонено",
                 "_$OpenIDProvider$_.PositiveAssertion" => "Провайдер OpenID.Подтверждено",
                 "_$PerformError$_" => "Ошибка выполнения",
@@ -371,15 +389,9 @@ namespace OneSTools.EventLog
         {
             if (_disposedValue) return;
 
-            _bracketsReader?.Dispose();
-            _bracketsReader = null;
+            _fileStream?.Dispose();
             _fileStream = null;
-
-            _lgpFileWatcher?.Dispose();
-            _lgpFileWatcher = null;
-
-            _lgfReader = null;
-
+            _records = null;
             _disposedValue = true;
         }
 

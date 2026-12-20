@@ -1,5 +1,10 @@
 # Инструменты для чтения и экспорта журнала регистрации 1С
-Репозиторий содержит как библиотеки так и готовые инструменты для чтения и экспорта журнала регистрации 1С в ClickHouse и ElasticSearch. В основе служб экспорта находится pipeline (TPL Dataflow) обработка данных, за счет чего достигается высокая скорость экспорта с возможностью параметризации потребления ресурсов CPU<->RAM.
+
+**Версия форка 2.0.0.** В [инструкции для Windows x64](ci/windows/README.md) описаны обе автономные сборки с .NET 10, обновление и проверка выгрузки. Версию конкретного ZIP можно сверить по `BUILD.json`.
+
+Библиотеки и службы читают LGF/LGP и отправляют события в ClickHouse или Elasticsearch. При непрерывной записи в ClickHouse экспортёр переходит между файлами по имени и восстанавливает позицию по `FileName` и `EndPosition`. Пакеты отправляются последовательно. Архивная загрузка и Elasticsearch используют TPL Dataflow.
+
+Вместо повреждённой или сверхлимитной записи с известными границами экспортёр сохраняет событие `EventLogExporter.ReadError`. Менеджер пережидает блокировку списка баз без остановки активных потоков. Настройки и схема `EventLogItems` совместимы с предыдущей версией. Перед откатом сверьте сохранённую позицию по [инструкции восстановления](ci/windows/README.md#файлы-и-позиция).
 
 Обзор инструмента и использование в Docker (от [Андрея Овсянкина](https://github.com/EvilBeaver)):  
 [Сверхбыстрый Журнал Регистрации 1C с помощью Yandex Clickhouse](https://youtu.be/HnZ0Of-YpW0)
@@ -29,19 +34,19 @@
 "Manager": {
     "ClstFolders": [
       {
-        "Folder": "C:\\\\Program Files\\1cv8\\srvinfo\\reg_1541",
+        "Folder": "C:\\Example\\reg_1541",
         "Templates": [
           {
-            "Mask": "upp_main",
+            "Mask": "demo",
             "Template": "[IBNAME]_el"
           }
         ]
       },
       {
-        "Folder": "C:\\\\Program Files\\1cv8\\srvinfo\\reg_1542",
+        "Folder": "C:\\Example\\reg_1542",
         "Templates": [
           {
-            "Mask": "bp3_.*",
+            "Mask": "sample_.*",
             "Template": "[IBNAME]_el"
           }
         ]
@@ -54,7 +59,7 @@
 2. *Folder* - Путь к каталогу рабочего сервера (reg_*)
 3. *Templates* - шаблоны обрабатываемых наименований информационных баз и правила наименования баз данных логов  
   *Mask* - регулярное выражение, применяемое к имени информационной базы  
-  *Template* - шаблон имени базы данных хранения логов журнала. Обязательно должен содержать в себе переменную [IBNAME]  
+  *Template* - шаблон имени базы данных хранения логов журнала. Переменная `[IBNAME]` заменяется именем исходной базы.
   
 Информационные базы, которые не попали ни под одну из масок будут пропущены, экспорт их журналов выполняться не будет  
 
@@ -65,7 +70,7 @@
 ```json
 "Exporter": {
     "StorageType": 2,
-    "LogFolder": "C:\\Users\\akpaev.e.ENTERPRISE\\Desktop\\1Cv8Log",
+    "LogFolder": "C:\\Example\\1Cv8Log",
     "Portion": 10000,
     "TimeZone": "Europe/Moscow",
     "WritingMaxDegreeOfParallelism": 8,
@@ -93,14 +98,12 @@
 
 10. *HealthFolder* задаёт папку для состояния каждого потока ClickHouse. Относительные пути отсчитываются от исполняемого файла. В шаблонах Windows включён каталог `health`.
 
-В службах этой ветки для непрерывной выгрузки в ClickHouse действует последовательная отправка с повторным чтением позиции и проверкой отставания. Архивная загрузка и Elasticsearch используют исходный конвейер. [Описание восстановления, подготовки Windows и проверок](ci/windows/README.md).
-
-Проверки без сервера БД — `dotnet run --project tests/CheckpointPolicy -p:TestFramework=net10.0` и `dotnet run --project tests/LiveRecovery -c Release -p:GeneratePackageOnBuild=false`.
+Из корня проекта запустите `python3 ci/windows/check.py` с SDK .NET 10.0.405. Команда соберёт четыре проекта и запустит шесть наборов тестов без сервера БД. Для проверки с упаковкой обоих ZIP добавьте `--package` в чистом клоне с полной историей.
 
 **ClickHouse:**
 ```json
-"ConnectionStrings": {
-    "Default": "Host=localhost;Port=8123;Username=default;password=;Database=database_name;"
+"ClickHouse": {
+    "ConnectionString": "Host=clickhouse.example.invalid;Protocol=https;Port=8443;Username=eventlog_writer;Database=demo_el;"
   }
 ```
 **ElasticSearch:**
@@ -108,23 +111,23 @@
 "ElasticSearch": {
     "Nodes": [
       {
-        "Host": "http://192.168.0.95:9200",
+        "Host": "https://search3.example.invalid:9200",
         "AuthenticationType": "0"
       },
       {
-        "Host": "http://192.168.0.93:9200",
+        "Host": "https://search1.example.invalid:9200",
         "AuthenticationType": "1",
         "UserName": "",
         "Password": ""
-      }
+      },
       {
-        "Host": "http://192.168.0.94:9200",
+        "Host": "https://search2.example.invalid:9200",
         "AuthenticationType": "2",
         "Id": "",
         "ApiKey": ""
       }
     ],
-    "Index": "upp-main-el",
+    "Index": "demo-el",
     "Separation": "M",
     "MaximumRetries": 2,
     "MaxRetryTimeout": 30
@@ -146,7 +149,9 @@
 
 Так-же при первом подключении к узлу приложение проверяет наличие шаблона индекса (Index template) с именем "oneslogs" и при отсутствии - создает. Если шаблон уже создан, то его перезапись происходить не будет, так как предполагается возможная ручная модификация первично созданного шаблона.
 
-**Пример файла кофигурации, содержащий секции для всех поддерживаемых СУБД:**
+**Пример конфигурации с обеими СУБД**
+
+Для менеджера с ClickHouse удалите `Database=demo_el;` из строки подключения. Используйте `StorageType=1` для ClickHouse или `StorageType=2` для Elasticsearch.
 ```json
 {
   "Logging": {
@@ -159,10 +164,10 @@
   "Manager": {
     "ClstFolders": [
       {
-        "Folder": "C:\\\\Program Files\\1cv8\\srvinfo\\reg_1541",
+        "Folder": "C:\\Example\\reg_1541",
         "Templates": [
           {
-            "Mask": "upp_main",
+            "Mask": "demo",
             "Template": "[IBNAME]_el"
           }
         ]
@@ -171,7 +176,7 @@
   },
   "Exporter": {
     "StorageType": 2,
-    "LogFolder": "C:\\Users\\akpaev.e.ENTERPRISE\\Desktop\\1Cv8Log",
+    "LogFolder": "C:\\Example\\1Cv8Log",
     "Portion": 10000,
     "TimeZone": "Europe/Moscow",
     "WritingMaxDegreeOfParallelism": 1,
@@ -180,16 +185,16 @@
     "LoadArchive": false
   },
   "ClickHouse": {
-    "ConnectionString": "Host=192.168.0.93;Port=8123;Database=upp_main_el;Username=default;password=;"
+    "ConnectionString": "Host=clickhouse.example.invalid;Protocol=https;Port=8443;Username=eventlog_writer;Database=demo_el;"
   },
   "ElasticSearch": {
     "Nodes": [
       {
-        "Host": "http://192.168.0.95:9200",
+        "Host": "https://search3.example.invalid:9200",
         "AuthenticationType": "0"
       }
     ],
-    "Index": "upp-main-el",
+    "Index": "demo-el",
     "Separation": "M",
     "MaximumRetries": 2,
     "MaxRetryTimeout": 30
@@ -198,7 +203,9 @@
 ```
 
 ### Использование:
-Все приложения могут быть запущены в 2 режимах: как обычное приложение, либо как служба Windows/Linux. Для теста в Вашей среде, достаточно просто выполнить конфигурацию приложения в файле *appsettings.json*, установить runtime .net 5 (при его отсутствии) и запустить exe/dll. Базы данных в СУБД вручную создавать не нужно, они будут созданы автоматически.
+Приложения можно запускать из консоли или как службы. Для автономных архивов Windows x64 2.0.0 используйте [инструкцию из комплекта](ci/windows/README.md). Установка .NET отдельно не нужна.
+
+Примеры ниже относятся к самостоятельной сборке исходных проектов. Целевая платформа служб `net5.0` сохранена для совместимости. Поддержка этой версии .NET завершена. Для запуска DLL нужна соответствующая среда выполнения и настроенный файл `appsettings.json`.
 
 Для запуска приложения как службы необходимо (название службы и путь к исполняемому файлу подставить свои):</br>
 
@@ -232,7 +239,9 @@ systemctl daemon-reload
 systemctl start eventlogexporter.service
 ```
 
-### Результаты тестирования:
+### Исторические результаты тестирования
+
+Эти замеры относятся к прежней реализации. Производительность версии 2.0.0 зависит от источника и хранилища.
 Для теста был использован сервер с Intel Xeon E5-2643 3.40 GHz x2, 128 GB RAM и SAS дисками (Windows Server 2016). Экземпляр ElasticSearch установлен на хосте, экземпляр ClickHouse развернут на нем же в виртуальной машине (Hyper-V) с 4096 MiB RAM. Размер загружаемого журнала регистрации - 945 MiB.</br>
 
 |СУБД         |Порция|Время загрузки  |Потребляемая память  |Событий/сек  |MiB/сек  |Итоговый размер таблицы|

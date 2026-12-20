@@ -1,110 +1,70 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
-using OneSTools.BracketsFile;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace OneSTools.EventLog.Exporter.Manager
 {
     public class ClstWatcher : IDisposable
     {
         public delegate void InfoBaseAddedHandler(object sender, ClstEventArgs args);
-
         public delegate void InfoBaseDeletedHandler(object sender, ClstEventArgs args);
 
-        private readonly string _folder;
-        private readonly string _path;
-        private readonly List<TemplateItem> _templates;
-        private FileSystemWatcher _clstWatcher;
-        private Dictionary<string, (string, string)> _infoBases;
+        private readonly ClusterList _list;
+        private readonly CancellationTokenSource _stop = new();
 
         public ClstWatcher(string folder, List<TemplateItem> templates)
         {
-            _folder = folder;
-            _templates = templates;
-            _path = Path.Combine(_folder, "1CV8Clst.lst");
-            if (!File.Exists(_path))
-                throw new Exception("Couldn't find LST \"1CV8Clst.lst\" file");
-
-            _infoBases = ReadInfoBases();
-            InitializeWatcher();
+            _list = new ClusterList(folder, templates);
+            _list.Refresh();
+            _ = WatchAsync(_stop.Token);
         }
 
-        public ReadOnlyDictionary<string, (string Name, string DataBaseName)> InfoBases => new(_infoBases);
-
-        public void Dispose()
-        {
-            _clstWatcher?.Dispose();
-            GC.SuppressFinalize(this);
-        }
+        public ReadOnlyDictionary<string, (string Name, string DataBaseName)> InfoBases => _list.InfoBases;
 
         public event InfoBaseAddedHandler InfoBasesAdded;
         public event InfoBaseDeletedHandler InfoBasesDeleted;
 
-        private Dictionary<string, (string Name, string DataBaseName)> ReadInfoBases()
+        private async Task WatchAsync(CancellationToken token)
         {
-            var items = new Dictionary<string, (string, string)>();
-
-            var fileData = File.ReadAllText(_path);
-            var parsedData = BracketsParser.ParseBlock(fileData);
-
-            var infoBasesNode = parsedData[2];
-            int count = infoBasesNode[0];
-
-            if (count > 0)
-                for (var i = 1; i <= count; i++)
+            try
+            {
+                while (!token.IsCancellationRequested)
                 {
-                    var infoBaseNode = infoBasesNode[i];
-
-                    var elPath = Path.Combine(_folder, infoBaseNode[0]);
-                    string name = infoBaseNode[5];
-
-                    foreach (var template in _templates)
-                        if (Regex.IsMatch(name, template.Mask))
+                    await Task.Delay(ClusterList.PollMilliseconds, token).ConfigureAwait(false);
+                    lock (_stop)
+                    {
+                        var previous = InfoBases;
+                        if (token.IsCancellationRequested || !_list.Refresh()) continue;
+                        var current = InfoBases;
+                        if (ReferenceEquals(previous, current)) continue;
+                        foreach (var (key, (name, database)) in previous.Except(current))
                         {
-                            var dataBaseName = template.Template.Replace("[IBNAME]", name);
-                            items.Add(elPath, (name, dataBaseName));
-
-                            break;
+                            if (token.IsCancellationRequested) return;
+                            InfoBasesDeleted?.Invoke(this, new ClstEventArgs(key, name, database));
                         }
+                        foreach (var (key, (name, database)) in current.Except(previous))
+                        {
+                            if (token.IsCancellationRequested) return;
+                            InfoBasesAdded?.Invoke(this, new ClstEventArgs(key, name, database));
+                        }
+                    }
                 }
-
-            return items;
-        }
-
-        private void ReadInfoBasesAndRaiseEvents()
-        {
-            var newInfoBases = ReadInfoBases();
-
-            var added = newInfoBases.Except(_infoBases);
-            foreach (var (key, (item1, item2)) in added)
-                InfoBasesAdded?.Invoke(this, new ClstEventArgs(key, item1, item2));
-
-            var deleted = _infoBases.Except(newInfoBases);
-            foreach (var (key, (item1, item2)) in deleted)
-                InfoBasesDeleted?.Invoke(this, new ClstEventArgs(key, item1, item2));
-
-            _infoBases = newInfoBases;
-        }
-
-        private void InitializeWatcher()
-        {
-            _clstWatcher = new FileSystemWatcher(_folder, "1CV8Clst.lst")
-            {
-                NotifyFilter = NotifyFilters.CreationTime | NotifyFilters.LastWrite
-            };
-            _clstWatcher.Changed += ClstWatcher_Changed;
-            _clstWatcher.EnableRaisingEvents = true;
-        }
-
-        private void ClstWatcher_Changed(object sender, FileSystemEventArgs e)
-        {
-            lock (InfoBases)
-            {
-                ReadInfoBasesAndRaiseEvents();
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+        }
+
+        public void Dispose()
+        {
+            lock (_stop)
+            {
+                if (_stop.IsCancellationRequested) return;
+                _stop.Cancel();
+                _stop.Dispose();
+            }
+            GC.SuppressFinalize(this);
         }
     }
 }

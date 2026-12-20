@@ -40,8 +40,21 @@ namespace OneSTools.EventLog.Exporter.Core.ClickHouse
         {
             await CreateConnectionAsync(cancellationToken);
 
-            var commandText =
-                $"SELECT TOP 1 FileName, EndPosition, LgfEndPosition, Id FROM {TableName} ORDER BY DateTime DESC, EndPosition DESC";
+            // File order and byte offset define progress. Old imports may have assigned
+            // higher IDs to earlier files. Read only the four checkpoint columns in one
+            // aggregate pass and return no row at all for a new table.
+            var commandText = $@"
+                SELECT CAST(tupleElement(pos, 1) AS String) AS FileName,
+                       tupleElement(pos, 2) AS EndPosition,
+                       tupleElement(pos, 4) AS LgfEndPosition,
+                       lastId AS Id
+                FROM
+                (
+                    SELECT max(tuple(FileName, EndPosition, Id, LgfEndPosition)) AS pos,
+                           max(Id) AS lastId
+                    FROM {TableName}
+                    HAVING count() > 0
+                )";
 
             await using var cmd = _connection.CreateCommand();
             cmd.CommandText = commandText;

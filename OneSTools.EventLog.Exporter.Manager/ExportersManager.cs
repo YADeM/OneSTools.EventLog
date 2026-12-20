@@ -18,7 +18,6 @@ namespace OneSTools.EventLog.Exporter.Manager
     public class ExportersManager : BackgroundService
     {
         private readonly List<ClstFolder> _clstFolders;
-        private readonly List<ClstWatcher> _clstWatchers = new();
 
         private readonly int _collectedFactor;
 
@@ -37,8 +36,8 @@ namespace OneSTools.EventLog.Exporter.Manager
         private readonly int _portion;
         private readonly int _readingTimeout;
         private readonly Dictionary<string, (CancellationTokenSource Stop, Task Completion, string Target)>
-            _runExporters = new();
-        private bool _shuttingDown;
+            _runExporters = new(ClusterList.PathComparer);
+        private readonly HashSet<string> _deferred = new(ClusterList.PathComparer);
         private readonly string _separation;
 
         private readonly IServiceProvider _serviceProvider;
@@ -105,8 +104,8 @@ namespace OneSTools.EventLog.Exporter.Manager
             if (_clstFolders == null || _clstFolders.Count == 0)
                 throw new Exception("\"ClstFolders\" is not specified");
 
-            foreach (var clstFolder in _clstFolders.Where(clstFolder => !Directory.Exists(clstFolder.Folder)))
-                throw new Exception($"Clst folder ({clstFolder.Folder}) doesn't exist");
+            if (_clstFolders.Any(folder => string.IsNullOrWhiteSpace(folder.Folder)))
+                throw new Exception("Clst folder is not specified");
 
             if (_writingMaxDop <= 0)
                 throw new Exception("WritingMaxDegreeOfParallelism cannot be equal to or less than 0");
@@ -117,75 +116,75 @@ namespace OneSTools.EventLog.Exporter.Manager
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            var lists = _clstFolders.Select(f => new ClusterList(Path.GetFullPath(f.Folder), f.Templates)).ToArray();
+            var unavailable = new HashSet<int>();
             try
             {
-                foreach (var clstFolder in _clstFolders)
+                // One owner for all paths and targets. Polling also recovers a missed rename,
+                // an unlock without a write, and a journal created after the cluster entry.
+                while (!stoppingToken.IsCancellationRequested)
                 {
-                    var watcher = new ClstWatcher(clstFolder.Folder, clstFolder.Templates);
-                    _clstWatchers.Add(watcher);
-                    foreach (var (key, (name, dataBaseName)) in watcher.InfoBases)
-                        StartExporter(key, name, dataBaseName);
+                    var desired = new Dictionary<string, (string Name, string Database, string Target)>(
+                        ClusterList.PathComparer);
+                    for (var i = 0; i < lists.Length; i++)
+                    {
+                        stoppingToken.ThrowIfCancellationRequested();
+                        var list = lists[i];
+                        if (!list.Refresh())
+                        {
+                            if (unavailable.Add(i))
+                                _logger?.LogWarning("Cluster list {Index} unavailable or incomplete, retrying", i);
+                        }
+                        else if (unavailable.Remove(i))
+                            _logger?.LogInformation("Cluster list {Index} available again", i);
 
-                    watcher.InfoBasesAdded += ClstWatcher_InfoBasesAdded;
-                    watcher.InfoBasesDeleted += ClstWatcher_InfoBasesDeleted;
+                        foreach (var (path, (name, database)) in list.InfoBases)
+                        {
+                            var target = _storageType == StorageType.ClickHouse
+                                ? ClickHouseStorage.NormalizeDatabaseName(database) : database;
+                            desired.TryAdd(path, (name, database, target));
+                        }
+                    }
+
+                    await ReconcileAsync(desired, stoppingToken);
+                    await Task.Delay(ClusterList.PollMilliseconds, stoppingToken);
                 }
-                await Task.Delay(Timeout.Infinite, stoppingToken);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             finally
             {
-                lock (_runExporters) _shuttingDown = true;
-                var workers = _runExporters.Values.ToArray();
-                foreach (var worker in workers) worker.Stop.Cancel();
-                try { await Task.WhenAll(workers.Select(w => w.Completion)); }
-                finally
-                {
-                    foreach (var worker in workers) worker.Stop.Dispose();
-                }
+                await StopExportersAsync(_runExporters.Keys.ToArray());
             }
         }
 
-        private void ClstWatcher_InfoBasesDeleted(object sender, ClstEventArgs args)
+        private async Task ReconcileAsync(
+            Dictionary<string, (string Name, string Database, string Target)> desired, CancellationToken token)
         {
-            StopExporter(args.Path, args.Name);
-        }
-
-        private void ClstWatcher_InfoBasesAdded(object sender, ClstEventArgs args)
-        {
-            StartExporter(args.Path, args.Name, args.DataBaseName);
-        }
-
-        private void StartExporter(string path, string name, string dataBaseName)
-        {
-            var logFolder = Path.Combine(path, "1Cv8Log");
-
-            if (!File.Exists(Path.Combine(logFolder, "1Cv8.lgf")))
+            // Retire changed paths before starting replacements, including target swaps.
+            var removed = _runExporters.Keys.Where(path =>
+                !desired.TryGetValue(path, out var next) || next.Target != _runExporters[path].Target).ToArray();
+            await StopExportersAsync(removed);
+            _deferred.RemoveWhere(path => !desired.ContainsKey(path));
+            var targets = new HashSet<string>(_runExporters.Values.Select(worker => worker.Target));
+            foreach (var (path, (name, database, target)) in desired)
             {
-                _logger?.LogInformation("No LGF journal for {Source}", name);
-                return;
-            }
+                token.ThrowIfCancellationRequested();
+                if (_runExporters.ContainsKey(path)) continue;
 
-            lock (_runExporters)
-            {
-                if (_shuttingDown) return;
-                _runExporters.TryGetValue(path, out var previous);
-                if (previous.Stop != null && !previous.Stop.IsCancellationRequested) return;
-
-                // The driver normalizes the database name. Two mappings must not
-                // write to the same table even if the configured names differ.
-                var target = _storageType == StorageType.ClickHouse
-                    ? ClickHouseStorage.NormalizeDatabaseName(dataBaseName) : null;
-                if (target != null && _runExporters.Values.Any(w =>
-                    w.Target == target && !w.Stop.IsCancellationRequested))
+                var logFolder = Path.Combine(path, "1Cv8Log");
+                if (!File.Exists(Path.Combine(logFolder, "1Cv8.lgf")))
                 {
-                    _logger?.LogError("Refusing a second exporter for {Database}", target);
-                    return;
+                    if (_deferred.Add(path)) _logger?.LogInformation("Waiting for LGF journal for {Source}", name);
+                    continue;
                 }
-                var pending = _runExporters.Values
-                    .Where(w => w.Stop.IsCancellationRequested && w.Target == target)
-                    .Select(w => w.Completion).ToList();
-                if (previous.Completion != null) pending.Add(previous.Completion);
 
+                if (_storageType == StorageType.ClickHouse && !targets.Add(target))
+                {
+                    if (_deferred.Add(path)) _logger?.LogError("Refusing a second exporter for {Database}", target);
+                    continue;
+                }
+
+                _deferred.Remove(path);
                 var settings = new EventLogExporterSettings
                 {
                     LogFolder = logFolder, CollectedFactor = _collectedFactor,
@@ -194,15 +193,28 @@ namespace OneSTools.EventLog.Exporter.Manager
                     ReadingTimeout = _readingTimeout, TimeZone = _timeZone,
                     WritingMaxDop = _writingMaxDop, SkipEventsBeforeDate = _skipEventsBeforeDate
                 };
-                var stop = new CancellationTokenSource();
-                var completion = Task.Run(async () =>
+                var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+                var completion = Task.Run(() => RunExporterAsync(settings, database, stop.Token));
+                _runExporters.Add(path, (stop, completion, target));
+                _logger?.LogInformation("Starting export of {Source} to {Database}", name, database);
+            }
+        }
+
+        private async Task StopExportersAsync(string[] paths)
+        {
+            if (paths.Length == 0) return;
+            foreach (var path in paths) _runExporters[path].Stop.Cancel();
+            try
+            {
+                await Task.WhenAll(paths.Select(path => _runExporters[path].Completion));
+            }
+            finally
+            {
+                foreach (var path in paths)
                 {
-                    await Task.WhenAll(pending);
-                    previous.Stop?.Dispose();
-                    await RunExporterAsync(settings, dataBaseName, stop.Token);
-                });
-                _runExporters[path] = (stop, completion, target);
-                _logger?.LogInformation("Starting export of {Source} to {Database}", name, dataBaseName);
+                    _runExporters[path].Stop.Dispose();
+                    _runExporters.Remove(path);
+                }
             }
         }
 
@@ -227,19 +239,7 @@ namespace OneSTools.EventLog.Exporter.Manager
             }
         }
 
-        private void StopExporter(string id, string name)
-        {
-            lock (_runExporters)
-            {
-                if (!_shuttingDown && _runExporters.TryGetValue(id, out var worker))
-                {
-                    worker.Stop.Cancel();
-                    _logger?.LogInformation($"Event log exporter for \"{name}\" information base is stopped");
-                }
-            }
-        }
-
-        private IEventLogStorage GetStorage(string dataBaseName)
+        protected virtual IEventLogStorage GetStorage(string dataBaseName)
         {
             switch (_storageType)
             {
@@ -273,16 +273,6 @@ namespace OneSTools.EventLog.Exporter.Manager
                 default:
                     throw new Exception("Try to get a storage for unknown StorageType value");
             }
-        }
-
-        public override void Dispose()
-        {
-            base.Dispose();
-
-            foreach (var clstWatcher in _clstWatchers)
-                clstWatcher?.Dispose();
-
-            GC.SuppressFinalize(this);
         }
     }
 }
