@@ -88,31 +88,39 @@ class Journal:
                             '",0,\r\n{"U"},"",0,0,0,1,0,\r\n{0}\r\n}').encode())
                 self.expected.append((number, path.name, file.tell(), comment, EVENT))
 
-    def verify(self, db, phase):
+    def verify(self, db, phase, *, through=None):
+        source = self.expected[:through]
         table = self.database + ".EventLogItems"
         totals = db.query(f"SELECT count(), count()-uniqExact(tuple(FileName, EndPosition)), "
                           f"count()-uniqExact(Id) FROM {table}")
         count, duplicates, repeated_ids = map(int, totals.split())
-        print(f"{phase} {self.database}: rows={count}/{len(self.expected)} "
+        print(f"{phase} {self.database}: rows={count}/{len(source)} "
               f"duplicate_positions={duplicates} duplicate_ids={repeated_ids}")
-        if count != len(self.expected) or duplicates or repeated_ids:
+        if count != len(source) or duplicates or repeated_ids:
             raise RuntimeError(f"Wrong totals for {table}")
         rows = db.query(f"SELECT Id, FileName, EndPosition, Comment, Event FROM {table} ORDER BY Id")
-        expected = "\n".join("\t".join(map(str, row)) for row in self.expected)
+        expected = "\n".join("\t".join(map(str, row)) for row in source)
         if rows != expected:
             raise RuntimeError(f"Source mismatch for {table}\nExpected:\n{expected}\nReceived:\n{rows}")
 
-    def wait(self, db, process, health, *, checkpoint=False):
+    def status(self, process, health):
+        if process.poll() is not None:
+            raise RuntimeError(f"Exporter exited early: {process.returncode}")
         path = health / f"stream-{self.database}.json"
+        if not path.exists():
+            return None
+        state = json.loads(path.read_bytes())
+        if state["Pid"] != process.pid or state["Database"] != self.database:
+            raise RuntimeError(f"Unexpected health record: {state}")
+        return state
+
+    def wait(self, db, process, health, *, checkpoint=False):
         deadline = time.monotonic() + 45
         state = None
         while time.monotonic() < deadline:
-            if process.poll() is not None:
-                raise RuntimeError(f"Exporter exited early: {process.returncode}")
-            if path.exists():
-                state = json.loads(path.read_bytes())
-                if (state["Pid"] != process.pid or state["Database"] != self.database
-                        or state["State"] not in ("reading", "writing", "caught-up")):
+            state = self.status(process, health)
+            if state is not None:
+                if state["State"] not in ("reading", "writing", "caught-up"):
                     raise RuntimeError(f"Unexpected health record: {state}")
                 if checkpoint:
                     position = state["Id"], state["FileName"], state["Offset"]
@@ -127,14 +135,14 @@ class Journal:
 
 
 @contextmanager
-def exporter(db, application, journals, mode):
+def exporter(db, application, journals, mode, *, port=None):
     with tempfile.TemporaryDirectory(prefix="exporter-") as directory:
         work = Path(directory)
         health = work / "health"
         settings = dict(StorageType=1, CheckpointMode=mode, LoadArchive=False, HealthFolder=str(health),
                         TimeZone="UTC", ReadingTimeout=1, Portion=2)
         config = {"Exporter": settings}
-        connection = f"Host=127.0.0.1;Protocol=http;Port={db.port};Username=ci;Password={db.password};"
+        connection = f"Host=127.0.0.1;Protocol=http;Port={port or db.port};Username=ci;Password={db.password};"
         if application == "EventLogExporter":
             settings["LogFolder"] = str(journals[0].folder)
             connection += f"Database={journals[0].database};"

@@ -36,3 +36,6 @@ jobs:
 
       - name: Export synthetic logs to ClickHouse and verify every checkpoint
         run: python3 -u ci/clickhouse.py
+
+      - name: Recover from interrupted INSERTs and lost replies without restarting either service
+        run: python3 -u ci/clickhouse_outage.py
