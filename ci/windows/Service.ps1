@@ -57,6 +57,83 @@ function Copy-Distribution([string]$Source, [string]$Destination) {
     }
     Test-Distribution $Destination
 }
+# Windows repeats the last action until the failure count resets.
+$resetSeconds = 86400
+$restartDelays = @(10000, 10000, 60000)
+
+function Assert-ServiceRecovery {
+    # Query the SCM directly. sc.exe qfailure labels depend on the Windows locale.
+    if (-not ('OneSTools.ServiceRecovery' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace OneSTools {
+    public static class ServiceRecovery {
+        [StructLayout(LayoutKind.Sequential)]
+        struct FailureActions {
+            public uint ResetSeconds;
+            public IntPtr RebootMessage, Command;
+            public uint Count;
+            public IntPtr Actions;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct Action {
+            public int Type, Delay;
+        }
+
+        [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+        static extern bool QueryServiceConfig2W(SafeHandle service, int level,
+            IntPtr buffer, int size, out int needed);
+
+        public static void Check(SafeHandle service, int reset, int[] delays) {
+            const int SERVICE_CONFIG_FAILURE_ACTIONS = 2, SC_ACTION_RESTART = 1;
+            const int size = 8192; // Maximum QueryServiceConfig2 buffer.
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try {
+                int needed;
+                if (!QueryServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, buffer, size, out needed))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                var policy = (FailureActions)Marshal.PtrToStructure(buffer, typeof(FailureActions));
+                if (policy.ResetSeconds != reset || policy.Count != delays.Length || policy.Actions == IntPtr.Zero)
+                    throw new InvalidOperationException("Unexpected service recovery policy");
+                for (int i = 0; i < delays.Length; i++) {
+                    var p = IntPtr.Add(policy.Actions, i * Marshal.SizeOf(typeof(Action)));
+                    var action = (Action)Marshal.PtrToStructure(p, typeof(Action));
+                    if (action.Type != SC_ACTION_RESTART || action.Delay != delays[i])
+                        throw new InvalidOperationException("Unexpected recovery action " + (i + 1));
+                }
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+    }
+}
+'@
+    }
+    $controller = Get-Service -Name $service
+    try {
+        $handle = $controller.ServiceHandle
+        try { [OneSTools.ServiceRecovery]::Check($handle, $resetSeconds, $restartDelays) }
+        finally { $handle.Dispose() }
+    } finally { $controller.Dispose() }
+    Write-Host "Verified SCM restart delays (ms) $($restartDelays -join ',') and reset (s) $resetSeconds"
+}
+
+function Remove-InstalledService {
+    # Disable before stopping: a queued SCM restart can survive a manual stop.
+    Set-Service -Name $service -StartupType Disabled
+    $controller = Get-Service -Name $service
+    try {
+        if ($controller.Status -ne 'Stopped') {
+            Stop-Service -Name $service
+            $controller.WaitForStatus('Stopped',[timespan]::FromSeconds(45))
+        }
+    } finally { $controller.Dispose() }
+    & sc.exe delete $service | Out-Null
+    if ($LASTEXITCODE -ne 0) {throw 'Removal failed'}
+}
+
 Test-Distribution $PSScriptRoot
 if ($Mode -eq 'Integrity') {return}
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {throw 'Use Windows x64 PowerShell'}
@@ -87,11 +164,13 @@ if ($Mode -eq 'Install') {
     try {
         & sc.exe config $service start= delayed-auto | Out-Null
         if ($LASTEXITCODE -ne 0) {throw 'Cannot configure delayed start'}
+        $actions = ($restartDelays | ForEach-Object { "restart/$_" }) -join '/'
+        & sc.exe failure $service reset= $resetSeconds actions= $actions | Out-Null
+        if ($LASTEXITCODE -ne 0) {throw 'Cannot configure service recovery'}
         Start-Service -Name $service
         (Get-Service -Name $service).WaitForStatus('Running',[timespan]::FromSeconds(45))
     } catch {
-        if ((Get-Service -Name $service).Status -ne 'Stopped') {Stop-Service -Name $service}
-        & sc.exe delete $service | Out-Null
+        Remove-InstalledService
         throw
     }
     Write-Host 'Service started. Use Verify with the expected database names after the first events.'
@@ -102,12 +181,7 @@ if (!$svc -or $svc.PathName -ne ('"'+$exe+'"') -or !(Test-Path -LiteralPath $mar
     throw 'Expected the service installed by this exact package'
 }
 if ($Mode -eq 'Rollback') {
-    if ($svc.State -ne 'Stopped') {
-        Stop-Service -Name $service
-        (Get-Service -Name $service).WaitForStatus('Stopped',[timespan]::FromSeconds(45))
-    }
-    & sc.exe delete $service | Out-Null
-    if ($LASTEXITCODE -ne 0) {throw 'Removal failed'}
+    Remove-InstalledService
     Write-Host 'Service unregistered. Protected directory and database retained.'
     return
 }
@@ -124,6 +198,7 @@ if ($Mode -eq 'Backup') {
 if (!$Databases -or $svc.State -ne 'Running') {throw 'Expected running service and -Databases list'}
 $registry = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$service"
 if ($registry.Start -ne 2 -or $registry.DelayedAutoStart -ne 1) {throw 'Delayed startup is not configured'}
+Assert-ServiceRecovery
 foreach ($database in $Databases) {
     if ($database -notmatch '^\w+$') {throw 'Invalid database name'}
     $path = Join-Path $target ('health\stream-' + $database + '.json')

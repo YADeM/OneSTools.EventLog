@@ -13,9 +13,9 @@ from package import OUT, SERVICES, check_startup
 
 
 class WindowsService:
-    def __init__(self, exe):
+    def __init__(self, exe, name=None):
         self.exe = exe.resolve()
-        self.name = "EventLogCI-" + uuid.uuid4().hex
+        self.name = name or "EventLogCI-" + uuid.uuid4().hex
         self.pid = 0
 
     def pwsh(self, script):

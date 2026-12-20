@@ -48,3 +48,6 @@ jobs:
 
       - name: Verify automatic SCM recovery during ClickHouse inserts
         run: python -u ci/windows/test_recovery.py
+
+      - name: Install both ZIPs with Service.ps1 and verify crash recovery in ClickHouse
+        run: python -u ci/windows/test_install.py

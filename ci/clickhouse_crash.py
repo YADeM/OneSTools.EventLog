@@ -49,7 +49,7 @@ def kill_children(processes, segment):
         print(f"SIGKILL confirmed: PID={process.pid} segment={segment}")
 
 
-def crash(db, link, streams, segment, *, terminate=kill_children):
+def crash(db, link, streams, segment, *, terminate=kill_children, expected_processes=2):
     # The manager has one committed and one uncommitted stream. Swap them on the second kill.
     committed = {"ci_beta"} if segment == 1 else {"ci_single", "ci_alpha"}
     stages = {name: "lost-reply" if name in committed else "before-send" for name in link.targets}
@@ -66,8 +66,8 @@ def crash(db, link, streams, segment, *, terminate=kill_children):
             journal.verify(db, "held " + stages[journal.database], through=stored[journal])
 
         processes = {process for process, _ in streams.values()}
-        if len(processes) != 2:
-            raise RuntimeError("Expected one exporter and one manager")
+        if len(processes) != expected_processes:
+            raise RuntimeError(f"Expected {expected_processes} exporter process(es)")
         terminate(processes, segment)
 
     for journal in streams:

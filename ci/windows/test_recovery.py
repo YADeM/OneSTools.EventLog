@@ -15,9 +15,28 @@ from wsl_clickhouse import wsl_clickhouse
 
 
 def terminate(services, segment):
-    print(f"Crashing both Windows services during INSERT, segment={segment}")
+    print(f"Crashing {len(services)} Windows service(s) during INSERT, segment={segment}")
     for service in services:
         service.crash()
+
+
+def exercise(db, link, streams, services):
+    verify_streams(db, streams, "baseline")
+    for segment in (1, 2):
+        # Arm the next checkpoint check before terminating any process. The crash
+        # temporarily replaces this gate while the old INSERTs are in flight.
+        stages = {name: "before-send" for name in link.targets}
+        with hold_inserts(link, stages, discard=False) as pending:
+            stored = crash(db, link, streams, segment, terminate=terminate,
+                           expected_processes=len(services))
+            for service in services:
+                service.wait_running()
+            pending()
+            check_positions(streams, stored)
+        verify_streams(db, streams, "recovered")
+        for journal in streams:
+            journal.append(segment + 1, 1)
+        verify_streams(db, streams, "live")
 
 
 def main():
@@ -44,21 +63,7 @@ def main():
                 for journal in sources:
                     streams[journal] = service, health
 
-            verify_streams(db, streams, "baseline")
-            for segment in (1, 2):
-                # Arm the next checkpoint check before killing either process. The crash
-                # temporarily replaces this gate while the old INSERTs are in flight.
-                stages = {name: "before-send" for name in link.targets}
-                with hold_inserts(link, stages, discard=False) as pending:
-                    stored = crash(db, link, streams, segment, terminate=terminate)
-                    for service in services:
-                        service.wait_running()
-                    pending()
-                    check_positions(streams, stored)
-                verify_streams(db, streams, "recovered")
-                for journal in journals:
-                    journal.append(segment + 1, 1)
-                verify_streams(db, streams, "live")
+            exercise(db, link, streams, services)
 
         for journal in journals:
             journal.verify(db, "final")
