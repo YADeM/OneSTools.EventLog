@@ -1,28 +1,37 @@
-name: EventLogExporter .NET 5
+name: EventLogExporter (.NET 10 SDK)
 
 on:
   push:
-    branches: [ master ]
+    branches: [master]
   pull_request:
-    branches: [ master ]
+    branches: [master]
+
+permissions:
+  contents: read
 
 jobs:
   build:
-
+    name: Build services and run regression tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SDK_VERSION: '10.0.405'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
 
     steps:
-    - uses: actions/checkout@v2
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v1
-      with:
-        dotnet-version: 5.0.100
-    - name: Install dependencies
-      working-directory: ./OneSTools.EventLog.Exporter
-      run: dotnet restore
-    - name: Build
-      working-directory: ./OneSTools.EventLog.Exporter
-      run: dotnet build --configuration Release --no-restore
-    - name: Test
-      working-directory: ./OneSTools.EventLog.Exporter
-      run: dotnet test --no-restore --verbosity normal
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ env.SDK_VERSION }}
+
+      - name: Select the SDK
+        run: |
+          dotnet new globaljson --sdk-version "$SDK_VERSION" --roll-forward disable
+          dotnet --version
+
+      - name: Build all four projects and run the six offline suites
+        run: python3 ci/windows/check.py
