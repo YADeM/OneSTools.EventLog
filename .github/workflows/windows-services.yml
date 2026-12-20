@@ -1,0 +1,47 @@
+name: Windows services (.NET 10)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build and start Exporter and Manager on Windows
+    if: github.repository == 'YADeM/OneSTools.EventLog'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      SDK_VERSION: '10.0.405'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+      PYTHONUTF8: '1'
+      NUGET_PACKAGES: ${{ github.workspace }}\.nuget-packages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ env.SDK_VERSION }}
+
+      - name: Select the SDK
+        run: |
+          dotnet new globaljson --sdk-version "$env:SDK_VERSION" --roll-forward disable
+          dotnet --version
+
+      - name: Build all four projects and run the six offline suites
+        run: python ci/windows/check.py
+
+      - name: Package both win-x64 ZIPs and verify console startup
+        run: python ci/windows/package.py
+
+      - name: Start and stop both applications as Windows services
+        run: python ci/windows/test_services.py

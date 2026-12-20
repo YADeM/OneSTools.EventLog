@@ -1,5 +1,7 @@
 # Инструменты для чтения и экспорта журнала регистрации 1С
 
+[![Проверка служб Windows x64](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml)
+
 **Версия форка 2.0.0.** В [инструкции для Windows x64](ci/windows/README.md) описаны обе автономные сборки с .NET 10, обновление и проверка выгрузки. Версию конкретного ZIP можно сверить по `BUILD.json`.
 
 Библиотеки и службы читают LGF/LGP и отправляют события в ClickHouse или Elasticsearch. При непрерывной записи в ClickHouse экспортёр переходит между файлами по имени и восстанавливает позицию по `FileName` и `EndPosition`. Пакеты отправляются последовательно. Архивная загрузка и Elasticsearch используют TPL Dataflow.

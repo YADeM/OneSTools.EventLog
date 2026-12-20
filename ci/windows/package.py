@@ -1,4 +1,5 @@
 """Package the two Windows services from the fork without copying local configs."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -56,10 +57,28 @@ def example(manager):
 
 
 def smoke_windows(folder, name, manager):
-    # Run an unpacked copy against a loopback listener. No credentials or real data.
     for shell in ("powershell.exe", "pwsh.exe"):
         subprocess.run([shell, "-NoProfile", "-NonInteractive",
                         "-File", str(folder / "Service.ps1"), "-Mode", "Integrity"], check=True)
+    check_startup(folder, name, manager, console_process)
+
+
+@contextmanager
+def console_process(exe):
+    env = {k: v for k, v in os.environ.items()
+           if k.upper().split("__")[0] not in ("CLICKHOUSE", "EXPORTER", "MANAGER")}
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    process = subprocess.Popen([str(exe)], cwd=exe.parent, env=env)
+    try:
+        yield process.pid
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=10)
+
+
+def check_startup(folder, name, manager, launch):
+    # Run an unpacked copy against a loopback listener. No credentials or real data.
     cluster = folder / "test-cluster"
     uid = "00000000-0000-0000-0000-000000000001"
     log = cluster / uid / "1Cv8Log"
@@ -78,11 +97,7 @@ def smoke_windows(folder, name, manager):
         conn = "Host=127.0.0.1;Protocol=http;Port=%d;Username=default;" % listener.getsockname()[1]
         config["ClickHouse"]["ConnectionString"] = conn if manager else conn + "Database=demo_el;"
         (folder / "appsettings.json").write_text(json.dumps(config), encoding="utf-8")
-        env = {k: v for k, v in os.environ.items()
-               if k.upper().split("__")[0] not in ("CLICKHOUSE", "EXPORTER", "MANAGER")}
-        env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
-        process = subprocess.Popen([str(folder / (name + ".exe"))], cwd=folder, env=env)
-        try:
+        with launch(folder / (name + ".exe")) as pid:
             client, _ = listener.accept()
             with client:
                 client.settimeout(10)
@@ -95,7 +110,8 @@ def smoke_windows(folder, name, manager):
             while time.monotonic() < end:
                 if status.exists():
                     record = json.loads(status.read_bytes())
-                    if record["Pid"] == process.pid and record["State"].startswith("checkpoint-"):
+                    if (record["Pid"] == pid and record["Database"] == "demo_el"
+                            and record["State"].startswith("checkpoint-")):
                         break
                 time.sleep(0.1)
             else:
@@ -106,10 +122,6 @@ def smoke_windows(folder, name, manager):
                 if not client.recv(256).startswith((b"GET ", b"POST ")):
                     raise RuntimeError("Expected a second HTTP request from " + name)
             print("PASS Windows startup, HTTP 503, health report and automatic reconnect:", name)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=10)
 
 
 def add_licenses(folder, runtime):
