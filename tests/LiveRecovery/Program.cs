@@ -1,3 +1,4 @@
+using System.Text.Json;
 using OneSTools.EventLog;
 using OneSTools.EventLog.Exporter.Core;
 
@@ -13,6 +14,47 @@ void Check(bool ok, string description)
 {
     if (!ok) throw new Exception("FAIL " + description);
     Console.WriteLine("PASS " + description);
+}
+
+// Windows readers that omit FileShare.Delete block replacement. On Unix an open
+// reader permits rename, so block the staging file instead. Release on the first
+// actual failure, without relying on process startup or scheduler timing.
+{
+    var path = Path.Combine(folder, "stream-ci_beta.json");
+    var next = path + "." + Environment.ProcessId + ".tmp";
+    const string previous = """{"Pid":9460,"Id":7}""";
+    File.WriteAllText(path, previous);
+    IDisposable Block() => OperatingSystem.IsWindows()
+        ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+        : new Sandbox(Directory.CreateDirectory(next));
+
+    var warnings = new List<string>();
+    var position = new EventLogPosition("20250302000000.lgp", 356, 0, 10);
+    var status = new LiveStatus(folder, "ci_beta", warnings.Add);
+    using (Block())
+        status.Write("reading", position);
+    Check(warnings.Count == 2 && warnings[0].Contains("health file retry") &&
+        warnings[1].Contains("health file failed") && warnings[1].Contains("HRESULT=0x") &&
+        File.ReadAllText(path) == previous && !File.Exists(next),
+        "persistent health lock preserves previous JSON and stops retrying");
+
+    warnings.Clear();
+    var blocker = Block();
+    status = new LiveStatus(folder, "ci_beta", message =>
+    {
+        warnings.Add(message);
+        if (warnings.Count == 1) blocker.Dispose();
+    });
+    status.Write("reading", position);
+    var state = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(path));
+    Check(warnings.Count == 1 && warnings[0].Contains("health file retry") &&
+        state.GetProperty("Pid").GetInt32() == Environment.ProcessId &&
+        state.GetProperty("Database").GetString() == "ci_beta" &&
+        state.GetProperty("State").GetString() == "reading" &&
+        state.GetProperty("FileName").GetString() == position.FileName &&
+        state.GetProperty("Offset").GetInt64() == position.EndPosition &&
+        state.GetProperty("Id").GetInt64() == position.Id && !File.Exists(next),
+        "startup replaces stale PID and checkpoint after transient health lock");
 }
 
 using (var cancel = new CancellationTokenSource(10000))

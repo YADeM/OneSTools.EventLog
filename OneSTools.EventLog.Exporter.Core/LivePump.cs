@@ -46,7 +46,7 @@ namespace OneSTools.EventLog.Exporter.Core
             _portion = Math.Max(1, portion);
             _settings = settings;
             _disconnect = disconnect;
-            _status = new LiveStatus(healthFolder, name);
+            _status = new LiveStatus(healthFolder, name, Report);
             // Keep late-write detection across reconnections, including a lost INSERT response.
             var closed = new Dictionary<string, long>();
             Open = s => new EventLogReader(s, closed, Report);

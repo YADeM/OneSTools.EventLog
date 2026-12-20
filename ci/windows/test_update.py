@@ -14,6 +14,7 @@ import time
 
 from package import ROOT, digest
 from test_install import installed
+from test_health import verify_health_replacement
 from test_services import unpacked
 from clickhouse import Journal, service_settings
 from clickhouse_crash import verify_streams
@@ -133,6 +134,7 @@ def main():
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
         raise RuntimeError("Expected disposable hosted Windows runner")
     with previous_build() as archives, wsl_clickhouse() as db, tempfile.TemporaryDirectory() as tmp:
+        verify_health_replacement(db, archives, PREVIOUS)
         for app, shell, names in [
             ("EventLogExporter", "powershell.exe", ["ci_single"]),
             ("EventLogExportersManager", "pwsh.exe", ["ci_alpha", "ci_beta"]),

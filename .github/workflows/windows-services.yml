@@ -1,6 +1,7 @@
 name: Windows services (.NET 10)
 
 on:
+  workflow_dispatch:
   push:
     branches: [master]
   pull_request:
@@ -12,7 +13,9 @@ permissions:
 jobs:
   windows:
     name: Build and start Exporter and Manager on Windows
-    if: github.repository == 'YADeM/OneSTools.EventLog'
+    if: >-
+      github.repository == 'YADeM/OneSTools.EventLog' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/master')
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -52,5 +55,5 @@ jobs:
       - name: Install both ZIPs with Service.ps1 and verify crash recovery in ClickHouse
         run: python -u ci/windows/test_install.py
 
-      - name: Test Service.ps1 update and automatic rollback against ClickHouse
+      - name: Verify startup PID under file contention, Service.ps1 update and rollback
         run: python -u ci/windows/test_update.py
