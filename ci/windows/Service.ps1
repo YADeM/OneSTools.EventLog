@@ -66,7 +66,6 @@ function Assert-ServiceRecovery {
     if (-not ('OneSTools.ServiceRecovery' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace OneSTools {
@@ -95,7 +94,8 @@ namespace OneSTools {
             try {
                 int needed;
                 if (!QueryServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, buffer, size, out needed))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                    throw new InvalidOperationException("QueryServiceConfig2 failed, Win32 error " +
+                                                        Marshal.GetLastWin32Error());
                 var policy = (FailureActions)Marshal.PtrToStructure(buffer, typeof(FailureActions));
                 if (policy.ResetSeconds != reset || policy.Count != delays.Length || policy.Actions == IntPtr.Zero)
                     throw new InvalidOperationException("Unexpected service recovery policy");
