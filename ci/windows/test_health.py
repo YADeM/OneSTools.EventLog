@@ -1,4 +1,4 @@
-"""Compare the pinned and current managers under a Windows health-file sharing violation."""
+"""Exercise Windows sharing violations and registry replacement against real ClickHouse."""
 from contextlib import contextmanager, ExitStack
 from http.server import ThreadingHTTPServer
 import json
@@ -57,6 +57,7 @@ def verify_health_replacement(db, archives, previous):
         with test_link(db, [journal], server_type=ThreadingHTTPServer) as link:
             config, connection = service_settings(db, APP, [journal], "Validate", health, link.server_port)
             config["ClickHouse"] = {"ConnectionString": connection}
+            config["Logging"] = {"LogLevel": {"Default": "Debug", "Microsoft": "Warning"}}
             config["Exporter"]["Portion"] = 7
             for folder in (old, new):
                 (folder / "appsettings.json").write_text(json.dumps(config), encoding="utf-8")
@@ -88,3 +89,67 @@ def verify_health_replacement(db, archives, previous):
                     journal.wait(db, process, health)
             journal.verify(db, "PID recovered")
             print("PASS current manager published its PID and checkpoint before INSERT")
+
+
+def await_message(process, log, pattern, offset=0):
+    deadline = time.monotonic() + 30
+    while process.poll() is None and time.monotonic() < deadline:
+        output = log.read_bytes()
+        match = re.search(pattern, output[offset:])
+        if match:
+            return offset + match.end()
+        time.sleep(0.05)
+    raise RuntimeError(f"Missing manager diagnostic: {pattern!r} (exit={process.poll()})")
+
+
+def verify_registry_recovery(db):
+    with tempfile.TemporaryDirectory(prefix="registry-") as tmp, unpacked(APP) as folder, ExitStack() as children:
+        root = Path(tmp)
+        health, log = root / "health", root / "console.log"
+        journals = [Journal(root, f"ci_list_{i}") for i in range(5)]
+        for journal in journals:
+            journal.append(1, 4)
+        config, connection = service_settings(db, APP, journals, "Validate", health, None)
+        config["ClickHouse"] = {"ConnectionString": connection}
+        (folder / "appsettings.json").write_text(json.dumps(config), encoding="utf-8")
+        registry = root / "1CV8Clst.lst"
+        original = registry.read_bytes()
+        health.mkdir()
+        snapshot = health / "stream-ci_list_0.json"
+        previous = b'{"Pid":0,"Id":0}'
+        snapshot.write_bytes(previous)
+        # A real Windows handle with no FILE_SHARE_DELETE forces all six attempts to fail.
+        with snapshot.open("rb") as held:
+            process = children.enter_context(manager(folder, log))
+            offset = await_message(process, log, rb"ci_list_0: health file failed .*attempts=6 .*stage=replace")
+            if held.read() != previous or snapshot.read_bytes() != previous:
+                raise RuntimeError("The last published health file was lost")
+        offset = await_message(process, log, rb"ci_list_0: health file recovered .*failedPolls=[1-9]", offset)
+
+        def verify(phase):
+            for journal in journals:
+                journal.wait(db, process, health)
+                journal.verify(db, phase)
+
+        verify("health exhaustion and recovery")
+        for content, stage in [(None, b"open-missing"), (b"\xff\xfe\xff", b"decode"), (b"{0,0,{0}", b"parse")]:
+            if content is None:
+                registry.unlink()
+            else:
+                temp = root / "registry.next"
+                temp.write_bytes(content)
+                temp.replace(registry)
+            offset = await_message(process, log, rb"Cluster list failed .*stage=" + stage, offset)
+            for journal in journals:
+                journal.append(1, 4)
+            verify(stage.decode())
+        temp = root / "registry.next"
+        temp.write_bytes(original)
+        temp.replace(registry)
+        await_message(process, log, rb"Cluster list recovered .*failedPolls=[1-9]", offset)
+        for journal in journals:
+            journal.append(2, 4)
+        verify("registry restored")
+        if log.read_bytes().count(b"Starting export of ci_list_") != len(journals):
+            raise RuntimeError("Manager restarted a worker during registry recovery")
+        print("PASS five uninterrupted streams across exhausted health retries and missing/invalid registry")

@@ -18,7 +18,7 @@ namespace OneSTools.EventLog.Exporter.Manager
         public ClstWatcher(string folder, List<TemplateItem> templates)
         {
             _list = new ClusterList(folder, templates);
-            _list.Refresh();
+            _list.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
             _ = WatchAsync(_stop.Token);
         }
 
@@ -34,10 +34,11 @@ namespace OneSTools.EventLog.Exporter.Manager
                 while (!token.IsCancellationRequested)
                 {
                     await Task.Delay(ClusterList.PollMilliseconds, token).ConfigureAwait(false);
+                    var previous = InfoBases;
+                    if (!await _list.RefreshAsync(token).ConfigureAwait(false)) continue;
                     lock (_stop)
                     {
-                        var previous = InfoBases;
-                        if (token.IsCancellationRequested || !_list.Refresh()) continue;
+                        if (token.IsCancellationRequested) return;
                         var current = InfoBases;
                         if (ReferenceEquals(previous, current)) continue;
                         foreach (var (key, (name, database)) in previous.Except(current))

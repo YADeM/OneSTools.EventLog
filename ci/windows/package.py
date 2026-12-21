@@ -18,7 +18,7 @@ OUT = ROOT / "artifacts"
 PROJECT = "OneSTools.EventLog.Exporter"
 SERVICES = {PROJECT: "EventLogExporter", PROJECT + ".Manager": "EventLogExportersManager"}
 SDK = "10.0.405"
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 
 
 def git(*args):

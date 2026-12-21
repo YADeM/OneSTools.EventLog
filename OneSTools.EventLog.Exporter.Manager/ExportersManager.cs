@@ -116,8 +116,8 @@ namespace OneSTools.EventLog.Exporter.Manager
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            var lists = _clstFolders.Select(f => new ClusterList(Path.GetFullPath(f.Folder), f.Templates)).ToArray();
-            var unavailable = new HashSet<int>();
+            var lists = _clstFolders.Select((f, index) => new ClusterList(Path.GetFullPath(f.Folder), f.Templates,
+                (level, message) => _logger?.Log(level, "{Message} index={Index}", message, index))).ToArray();
             try
             {
                 // One owner for all paths and targets. Polling also recovers a missed rename,
@@ -130,13 +130,7 @@ namespace OneSTools.EventLog.Exporter.Manager
                     {
                         stoppingToken.ThrowIfCancellationRequested();
                         var list = lists[i];
-                        if (!list.Refresh())
-                        {
-                            if (unavailable.Add(i))
-                                _logger?.LogWarning("Cluster list {Index} unavailable or incomplete, retrying", i);
-                        }
-                        else if (unavailable.Remove(i))
-                            _logger?.LogInformation("Cluster list {Index} available again", i);
+                        await list.RefreshAsync(stoppingToken);
 
                         foreach (var (path, (name, database)) in list.InfoBases)
                         {

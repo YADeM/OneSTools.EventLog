@@ -3,7 +3,9 @@
 [![Проверка служб Windows x64](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/windows-services.yml)
 [![Выгрузка и перезапуск с ClickHouse](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml/badge.svg?branch=master)](https://github.com/YADeM/OneSTools.EventLog/actions/workflows/clickhouse.yml)
 
-**[Версия форка 2.1.0](https://github.com/YADeM/OneSTools.EventLog/releases/tag/v2.1.0).** В [инструкции для Windows x64](ci/windows/README.md) описаны обе автономные сборки с .NET 10, обновление и проверка выгрузки. Версию конкретного ZIP можно сверить по `BUILD.json`.
+**Ветка `master` готовится к версии 2.1.1.** Менеджер повторяет чтение реестра кластера при кратком сбое. Обе службы считают повторы публикации состояния, сообщают о восстановлении и предупреждают об устаревании снимка. Подробнее см. [диагностику 2.1.1](ci/windows/README.md#диагностика-файлов).
+
+[Опубликованная версия 2.1.0](https://github.com/YADeM/OneSTools.EventLog/releases/tag/v2.1.0) и [инструкция для Windows x64 этой версии](https://github.com/YADeM/OneSTools.EventLog/blob/v2.1.0/ci/windows/README.md) доступны отдельно. Версию конкретного ZIP можно сверить по `BUILD.json`.
 
 В 2.1.0 оба проекта служб собираются для `net10.0`. При новой установке `Service.ps1` настраивает перезапуск после аварии. При обновлении скрипт создаёт резервную копию, переносит настройки и возвращает прежнюю сборку при ошибке. Если Windows временно блокирует файл состояния, служба повторяет запись PID и подтверждённой позиции.
 
@@ -208,7 +210,7 @@
 ```
 
 ### Использование:
-Приложения можно запускать из консоли или как службы. Для автономных архивов Windows x64 2.1.0 используйте [инструкцию из комплекта](ci/windows/README.md). Установка .NET отдельно не нужна.
+Приложения можно запускать из консоли или как службы. Для автономных архивов Windows x64 2.1.1 используйте [инструкцию из комплекта](ci/windows/README.md). Установка .NET отдельно не нужна.
 
 Проекты EventLogExporter и EventLogExportersManager используют `net10.0`. Обе библиотеки сохраняют целевую платформу `netstandard2.1`. Для сборки из исходников установите SDK .NET 10 и выполните `dotnet build OneSTools.EventLog.sln -c Release`. Для запуска DLL из `Build/Release/net10.0` нужны среда выполнения .NET 10 и настроенный `appsettings.json` для выбранной службы.
 

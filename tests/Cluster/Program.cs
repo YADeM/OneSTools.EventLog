@@ -1,13 +1,95 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using System.Text;
 using OneSTools.EventLog;
 using OneSTools.EventLog.Exporter.Core;
 using OneSTools.EventLog.Exporter.Manager;
 
+await RetryAndDiagnostics();
 await Task.WhenAll(MissingAndLocked(), ReplaceAndRecover(), ManagerLifecycle(), LockedStartAndTargetCollision(),
     DisposeDuringNotification(), MissingScalars());
-Console.WriteLine("PASS 6 cluster scenarios: lock, snapshot recovery, five workers, target handoff, disposal, missing fields");
+Console.WriteLine("PASS cluster retry, diagnostics, lock, snapshot recovery, five workers, target handoff, disposal, missing fields");
+
+static async Task RetryAndDiagnostics()
+{
+    using var cluster = new Cluster();
+    var original = Cluster.List("One", "Two", "Three", "Four", "Five");
+    cluster.Replace(original);
+    var messages = new List<string>();
+    var opens = 0;
+    Func<string, Stream> open = File.OpenRead;
+    var list = new ClusterList(cluster.Folder, cluster.Templates,
+        (level, text) => messages.Add($"{level} {text}"), path => { opens++; return open(path); });
+    Task<bool> Poll() => list.RefreshAsync(CancellationToken.None);
+    Check(await Poll() && list.InfoBases.Count == 5, "Start with five sources");
+    var stable = list.InfoBases;
+    File.Delete(cluster.FilePath);
+    open = path =>
+    {
+        try { return File.OpenRead(path); }
+        catch (FileNotFoundException)
+        {
+            cluster.Replace(Cluster.List("Other"));
+            throw;
+        }
+    };
+    Check(await Poll() && opens == 3 && messages.First().Contains("stage=open-missing") &&
+        messages.Last().Contains("recovered attempts=2") &&
+        messages.All(m => m.StartsWith("Debug")) && list.InfoBases == stable,
+        "Fresh handle must not count as two confirmations");
+    open = File.OpenRead;
+    File.WriteAllBytes(cluster.FilePath, new byte[] { 0xff, 0xfe, 0xff });
+    Check(!await Poll() && messages.Last().Contains("stage=decode") && list.InfoBases == stable,
+        "Invalid UTF-8 keeps last good snapshot");
+    cluster.Replace(Cluster.List("Other"));
+    Check(await Poll() && list.InfoBases == stable && messages.Last().Contains("failedPolls=1"),
+        "Invalid read reset pending confirmation");
+    cluster.Replace(original);
+    Check(await Poll(), "Original sources");
+
+    foreach (var (data, stage) in new[] {
+        ("{0,0,{0}", "parse"), ("{0,0,{1,{..,0,0,0,0,\"PRIVATE\"}}}", "validate")
+    })
+    {
+        cluster.Replace(data);
+        Check(!await Poll() && messages.Last().Contains("stage=" + stage) && list.InfoBases == stable,
+            "Malformed snapshot " + stage);
+    }
+
+    cluster.Replace(original);
+    open = _ => throw new UnauthorizedAccessException("PRIVATE");
+    int before = opens;
+    Check(!await Poll() && !await Poll() && opens == before + 2 && list.InfoBases == stable &&
+        messages.Count(m => m.Contains("stage=open-denied")) == 1 &&
+        messages.Last().StartsWith("Warning") && messages.Last().Contains("lastGoodAgeMs="),
+        "Persistent denial warns once without a fast retry");
+    open = File.OpenRead;
+    Check(await Poll() && messages.Last().StartsWith("Information") && messages.Last().Contains("failedPolls=4"),
+        "Recovery accounts for all failed polls");
+
+    before = opens;
+    open = path => opens == before + 1 ? new GrowingStream(Encoding.UTF8.GetBytes(original)) : File.OpenRead(path);
+    Check(await Poll() && opens == before + 2 && messages.Last().Contains("stage=changed-length"),
+        "Changed size retries with a fresh handle");
+    open = _ => throw new IOException("PRIVATE", unchecked((int)0x80070020));
+    before = opens;
+    Check(!await Poll() && opens == before + 2 && messages.Last().Contains("stage=open-locked") &&
+        messages.Last().Contains("attempts=2") && messages.All(m => !m.Contains("PRIVATE")) &&
+        list.InfoBases == stable, "Locked registry and redacted diagnostics");
+    Check(!await Poll() && opens == before + 3, "No repeated fast retry during continuing outage");
+    open = File.OpenRead;
+    Check(await Poll(), "Lock released");
+    using var cancel = new CancellationTokenSource();
+    open = _ => { cancel.Cancel(); throw new FileNotFoundException(); };
+    try { await list.RefreshAsync(cancel.Token); throw new Exception("Retry ignored cancellation"); }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+    open = File.OpenRead;
+    cluster.Replace(Cluster.List("Other"));
+    Check(await Poll() && list.InfoBases == stable && await Poll() && list.InfoBases.Count == 1,
+        "Two valid checks required after recovery");
+}
 
 static async Task MissingScalars()
 {
@@ -184,6 +266,12 @@ static async Task WaitUntil(Func<bool> ready, string message)
 static void Check(bool success, string message)
 {
     if (!success) throw new Exception(message);
+}
+
+sealed class GrowingStream(byte[] content) : MemoryStream(content)
+{
+    private int _checks;
+    public override long Length => base.Length + _checks++;
 }
 
 sealed class Cluster : IDisposable

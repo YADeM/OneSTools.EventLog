@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using OneSTools.EventLog;
 using OneSTools.EventLog.Exporter.Core;
 
@@ -30,24 +31,26 @@ void Check(bool ok, string description)
 
     var warnings = new List<string>();
     var position = new EventLogPosition("20250302000000.lgp", 356, 0, 10);
-    var status = new LiveStatus(folder, "ci_beta", warnings.Add);
+    var status = new LiveStatus(folder, "ci_beta", (level, message) => warnings.Add($"{level} {message}"));
     using (Block())
         status.Write("reading", position);
-    Check(warnings.Count == 2 && warnings[0].Contains("health file retry") &&
-        warnings[1].Contains("health file failed") && warnings[1].Contains("HRESULT=0x") &&
+    Check(warnings.Count == 2 && warnings[0].Contains("Debug health file retry") &&
+        warnings[1].Contains("Warning health file failed") && warnings[1].Contains("HRESULT=0x") &&
+        warnings[1].Contains("attempts=6") &&
         File.ReadAllText(path) == previous && !File.Exists(next),
         "persistent health lock preserves previous JSON and stops retrying");
 
     warnings.Clear();
     var blocker = Block();
-    status = new LiveStatus(folder, "ci_beta", message =>
+    status = new LiveStatus(folder, "ci_beta", (level, message) =>
     {
         warnings.Add(message);
         if (warnings.Count == 1) blocker.Dispose();
     });
     status.Write("reading", position);
     var state = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(path));
-    Check(warnings.Count == 1 && warnings[0].Contains("health file retry") &&
+    Check(warnings.Count == 2 && warnings[0].Contains("health file retry") &&
+        warnings[1].Contains("health file recovered") && warnings[1].Contains("attempts=2") &&
         state.GetProperty("Pid").GetInt32() == Environment.ProcessId &&
         state.GetProperty("Database").GetString() == "ci_beta" &&
         state.GetProperty("State").GetString() == "reading" &&
@@ -55,6 +58,45 @@ void Check(bool ok, string description)
         state.GetProperty("Offset").GetInt64() == position.EndPosition &&
         state.GetProperty("Id").GetInt64() == position.Id && !File.Exists(next),
         "startup replaces stale PID and checkpoint after transient health lock");
+}
+
+// Exercise the exact Windows HRESULTs independently of the host filesystem.
+foreach (var (code, failures) in new[] { (32, 1), (1175, 2), (1175, 6) })
+{
+    var messages = new List<string>();
+    var path = Path.Combine(folder, "stream-probe.json");
+    File.WriteAllText(path, "{}");
+    var calls = 0;
+    long now = 0;
+    var status = new LiveStatus(folder, "probe", (level, text) => messages.Add($"{level} {text}"),
+        (next, target) =>
+        {
+            Check(File.ReadAllText(target) == "{}", "original snapshot survives contention");
+            now += 10;
+            if (++calls <= failures) throw new IOException("PRIVATE", unchecked((int)0x80070000) | code);
+            File.Replace(next, target, null);
+        }, () => now);
+    status.Write("writing", new EventLogPosition("1.lgp", 100, 0, 1));
+    bool failed = failures == 6;
+    var expected = Math.Min(6, failures + 1);
+    Check(calls == expected && messages.Count == 2 &&
+        messages[1].StartsWith(failed ? "Warning health file failed" : "Debug health file recovered") &&
+        messages[1].Contains($"attempts={expected} elapsedMs={10 * expected}") &&
+        messages.All(m => m.Contains($"HRESULT=0x8007{code:X4} stage=replace") && !m.Contains("PRIVATE")) &&
+        (File.ReadAllText(path) == "{}") == failed && !File.Exists(path + "." + Environment.ProcessId + ".tmp"),
+        $"Windows {code}, {expected} attempts, failed={failed}");
+
+    now += 90000;
+    status.CheckAge();
+    status.CheckAge();
+    Check(messages.Count(m => m.StartsWith("Warning health file stale")) == 1, "one stale alert");
+    now += 900000;
+    File.WriteAllText(path, "{}");
+    status.Write("caught-up", null);
+    Check(messages.Any(m => m.StartsWith("Information health file fresh")) &&
+        messages.Any(m => m.Contains($"summary operations=2 retries={expected - 1} " +
+            $"recoveredOnRetry={(failed ? 0 : 1)} failed={(failed ? 1 : 0)} consecutiveFailures=0")),
+        "publication recovery and cumulative counters");
 }
 
 using (var cancel = new CancellationTokenSource(10000))
